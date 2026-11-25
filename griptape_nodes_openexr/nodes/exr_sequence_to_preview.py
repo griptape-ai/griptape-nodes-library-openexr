@@ -10,8 +10,7 @@ from typing import Any
 
 from griptape.artifacts import VideoUrlArtifact
 from griptape_nodes.common.sequences import SequenceEntry
-from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterMode
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
+from griptape_nodes.exe_types.core_types import ParameterGroup, ParameterMode
 from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
 from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
@@ -29,11 +28,10 @@ from static_ffmpeg import run  # type: ignore[import-untyped]
 
 from griptape_nodes_openexr.exr import render_limits, sequence_canvas
 from griptape_nodes_openexr.exr.channel_selection import select_display_channels
+from griptape_nodes_openexr.exr.colour.color_controls import ColorControls
 from griptape_nodes_openexr.exr.colour.ocio_helpers import (
     ColorParamsProtocol,
-    add_color_mode_parameters,
     apply_color_management,
-    handle_color_mode_change,
     read_color_settings,
 )
 from griptape_nodes_openexr.exr.colour.tone_mapping import (
@@ -64,6 +62,7 @@ from griptape_nodes_openexr.exr.sequence_helpers import (
     run_over_sequence,
     sequence_path_parameter,
 )
+from griptape_nodes_openexr.reactive_parameters import ReactiveNode
 
 logger = logging.getLogger("griptape_nodes")
 
@@ -142,7 +141,7 @@ MISSING_FRAMES_ERROR = "error"
 MISSING_FRAMES_BLACK = "black"
 
 
-class EXRSequenceToPreview(SuccessFailureNode):
+class EXRSequenceToPreview(ReactiveNode):
     """Convert an EXR frame sequence to an MP4 preview with optional color management.
 
     Accepts a Sequence artifact (from ScanSequenceNode), converts each frame from
@@ -212,12 +211,7 @@ class EXRSequenceToPreview(SuccessFailureNode):
 
         # No embed_color_profile: YUV video players use CICP stream and colr
         # container tags, which this node always writes below.
-        (
-            self._color_mode_param,
-            self._tone_mapping_param,
-            self._color_params_param,
-            _,
-        ) = add_color_mode_parameters(self, include_embed_profile=False)
+        self._color = ColorControls.bind(self)
 
         # TODO: output path/URL may be derivable from the Artifact Manager in future
         self._format_param = ParameterString(
@@ -305,16 +299,6 @@ class EXRSequenceToPreview(SuccessFailureNode):
             parameter_group_initially_collapsed=True,
         )
 
-    def after_value_set(self, parameter: Parameter, value: Any) -> None:
-        if parameter.name == self._color_mode_param.name:
-            handle_color_mode_change(
-                self,
-                value,
-                self._tone_mapping_param.name,
-                self._color_params_param.name,
-                None,
-            )
-
     def _get_processing_speed_settings(self) -> tuple[str, int]:
         """Return (preset, crf) for the current processing_speed value."""
         speed = self.get_parameter_value("processing_speed")
@@ -334,7 +318,7 @@ class EXRSequenceToPreview(SuccessFailureNode):
 
         try:
             _, tone_mapping, color_params = read_color_settings(
-                self, self._color_mode_param, self._tone_mapping_param, self._color_params_param
+                self, self._color.color_mode, self._color.tone_mapping, self._color.color_params
             )
         except ValueError as e:
             self._on_fail(str(e))

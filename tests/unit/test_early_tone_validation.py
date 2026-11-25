@@ -33,7 +33,7 @@ def test_execution_settings_preserve_defaults_and_aliases(tone: str | None, expe
     node = ReadEXR("settings")
     node.set_parameter_value("tone_mapping", tone, initial_setup=True)
     mode, canonical, artifact = read_color_settings(
-        node, node._color_mode_param, node._tone_mapping_param, node._color_params_param
+        node, node._color.color_mode, node._color.tone_mapping, node._color.color_params
     )
     assert mode == COLOR_MODE_BASIC
     assert canonical == expected
@@ -45,7 +45,7 @@ def test_ocio_settings_require_an_artifact_before_validating_hidden_tone() -> No
     node.set_parameter_value("color_mode", COLOR_MODE_OCIO)
     node.set_parameter_value("tone_mapping", "filmic", initial_setup=True)
     with pytest.raises(ValueError, match="OCIO mode requires a connected color_params artifact"):
-        read_color_settings(node, node._color_mode_param, node._tone_mapping_param, node._color_params_param)
+        read_color_settings(node, node._color.color_mode, node._color.tone_mapping, node._color.color_params)
 
 
 @pytest.mark.parametrize("node_type", _NODE_TYPES)

@@ -174,6 +174,11 @@ def canonical_tone_mapping(tone_mapping: str) -> str:
     return _CANONICAL_TONES.get(tone_mapping.lower(), tone_mapping)
 
 
+def normalise_tone_mapping_parameter(value: str) -> str:
+    """Default an empty parameter value, otherwise resolve aliases and casing."""
+    return canonical_tone_mapping(value) if value else TONE_DEFAULT
+
+
 def validate_tone_mapping(tone_mapping: str) -> str:
     """Resolve `tone_mapping` to its canonical choice, raising ValueError if retired or unknown."""
     key = tone_mapping.lower()

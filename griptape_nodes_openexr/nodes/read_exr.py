@@ -12,7 +12,6 @@ from griptape.artifacts import ImageUrlArtifact
 from griptape_nodes.common.macro_parser import MacroSyntaxError, ParsedMacro
 from griptape_nodes.common.sequences import Sequence, SequenceEntry
 from griptape_nodes.exe_types.core_types import NodeMessageResult, Parameter, ParameterGroup, ParameterMode
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
 from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
@@ -35,10 +34,9 @@ from griptape_nodes_openexr.exr.channel_selection import (
     select_alpha_channel,
     select_display_channels,
 )
+from griptape_nodes_openexr.exr.colour.color_controls import ImageColorControls
 from griptape_nodes_openexr.exr.colour.ocio_helpers import (
     ColorParamsProtocol,
-    add_color_mode_parameters,
-    handle_color_mode_change,
     read_color_settings,
 )
 from griptape_nodes_openexr.exr.colour.tone_mapping import EV_MAX, EV_MIN
@@ -53,6 +51,7 @@ from griptape_nodes_openexr.exr.exr_io import scan_exr_header
 from griptape_nodes_openexr.exr.rendering import render_part_png
 from griptape_nodes_openexr.exr.sequence_helpers import resolve_sequence_path, sequence_path_parameter
 from griptape_nodes_openexr.exr.viewer_launcher import handle_viewer_button_click
+from griptape_nodes_openexr.reactive_parameters import ReactiveNode
 
 if TYPE_CHECKING:
     from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
@@ -156,7 +155,7 @@ class RenderState:
     source_path: str
 
 
-class ReadEXR(SuccessFailureNode):
+class ReadEXR(ReactiveNode):
     """Read an EXR file or frame sequence and emit a viewable image in one node.
 
     Takes a path or a Sequence, scans the header, decodes the selected part and
@@ -242,27 +241,8 @@ class ReadEXR(SuccessFailureNode):
                 tooltip="Exposure in EV stops applied before tone mapping or OCIO transform",
                 allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
             )
-            (
-                self._color_mode_param,
-                self._tone_mapping_param,
-                self._color_params_param,
-                self._embed_color_profile_param,
-            ) = add_color_mode_parameters(
-                self,
-                color_mode_tooltip="Color management mode. 'basic' uses local tone mapping; 'ocio' uses the connected OCIOColorParamsArtifact.",
-                color_params_tooltip="OCIO color parameters artifact (source colorspace, display, view). Required when color_mode is 'ocio'.",
-            )
         self.add_node_element(color_group)
-        # add_color_mode_parameters registers its parameters on the node directly, which
-        # re-parents them out of the group context. Pull them back in so the whole colour
-        # section collapses together.
-        for parameter in (
-            self._color_mode_param,
-            self._tone_mapping_param,
-            self._color_params_param,
-            self._embed_color_profile_param,
-        ):
-            color_group.add_child(parameter)
+        self._color = ImageColorControls.bind(self, group=color_group)
 
         # --- Outputs ---
         self._image_param = Parameter(
@@ -393,15 +373,7 @@ class ReadEXR(SuccessFailureNode):
     # ------------------------------------------------------------------
 
     def after_value_set(self, parameter: Parameter, value: Any) -> None:
-        if parameter.name == self._color_mode_param.name:
-            handle_color_mode_change(
-                self,
-                value,
-                self._tone_mapping_param.name,
-                self._color_params_param.name,
-                self._embed_color_profile_param.name,
-            )
-            return
+        super().after_value_set(parameter, value)
 
         if parameter.name == self._part_name_param.name:
             # Layers belong to a part, so the dropdown has to follow the part selection.
@@ -684,7 +656,7 @@ class ReadEXR(SuccessFailureNode):
 
         try:
             color_mode, tone_mapping, color_params = read_color_settings(
-                self, self._color_mode_param, self._tone_mapping_param, self._color_params_param
+                self, self._color.color_mode, self._color.tone_mapping, self._color.color_params
             )
         except ValueError as e:
             self._on_fail(str(e))
@@ -819,7 +791,7 @@ class ReadEXR(SuccessFailureNode):
             exposure_ev=float(self.get_parameter_value(self._exposure_param.name) or 0.0),
             color_mode=color_mode,
             tone_mapping=tone_mapping,
-            embed_color_profile=bool(self.get_parameter_value(self._embed_color_profile_param.name)),
+            embed_color_profile=bool(self.get_parameter_value(self._color.embed_color_profile.name)),
             color_params=color_params,
         )
 

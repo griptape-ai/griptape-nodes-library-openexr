@@ -56,13 +56,29 @@ class TestColorModeDefaults:
         node = _make_node(node_type, ocio_available=ocio_available)
 
         _assert_visibility(node, ocio_active=False)
+        assert "_color_mode" not in node.metadata
 
-    def test_selecting_ocio_shows_ocio_controls(self, node_type: type, ocio_available: bool) -> None:
+    def test_live_switches_update_visibility_and_metadata(self, node_type: type, ocio_available: bool) -> None:
         node = _make_node(node_type, ocio_available=ocio_available)
 
         node.set_parameter_value("color_mode", COLOR_MODE_OCIO)
 
         assert node.get_parameter_value("color_mode") == COLOR_MODE_OCIO
+        assert node.metadata["_color_mode"] == COLOR_MODE_OCIO
+        _assert_visibility(node, ocio_active=True)
+
+        node.set_parameter_value("color_mode", COLOR_MODE_BASIC)
+
+        assert node.get_parameter_value("color_mode") == COLOR_MODE_BASIC
+        assert node.metadata["_color_mode"] == COLOR_MODE_BASIC
+        _assert_visibility(node, ocio_active=False)
+
+    def test_exposure_edit_preserves_colour_state(self, node_type: type, ocio_available: bool) -> None:
+        node = _make_node(node_type, ocio_available=ocio_available, metadata={"_color_mode": COLOR_MODE_OCIO})
+
+        node.set_parameter_value("exposure", 1.0)
+
+        assert node.metadata["_color_mode"] == COLOR_MODE_OCIO
         _assert_visibility(node, ocio_active=True)
 
     def test_restored_ocio_value_without_metadata_shows_ocio_controls(
@@ -75,6 +91,7 @@ class TestColorModeDefaults:
         node.set_parameter_value("color_mode", COLOR_MODE_OCIO, initial_setup=True)
 
         assert node.get_parameter_value("color_mode") == COLOR_MODE_OCIO
+        assert "_color_mode" not in node.metadata
         _assert_visibility(node, ocio_active=True)
 
     def test_restored_basic_value_shows_basic_controls(self, node_type: type, ocio_available: bool) -> None:
@@ -83,12 +100,55 @@ class TestColorModeDefaults:
         node.set_parameter_value("color_mode", COLOR_MODE_BASIC, initial_setup=True)
 
         assert node.get_parameter_value("color_mode") == COLOR_MODE_BASIC
+        assert node.metadata["_color_mode"] == COLOR_MODE_OCIO
         _assert_visibility(node, ocio_active=False)
 
-    def test_saved_ocio_metadata_shows_ocio_controls(self, node_type: type, ocio_available: bool) -> None:
-        node = _make_node(node_type, ocio_available=ocio_available, metadata={"_color_mode": COLOR_MODE_OCIO})
+    @pytest.mark.parametrize("saved_mode", [COLOR_MODE_BASIC, COLOR_MODE_OCIO])
+    def test_saved_metadata_seeds_visibility_only(self, node_type: type, ocio_available: bool, saved_mode: str) -> None:
+        node = _make_node(node_type, ocio_available=ocio_available, metadata={"_color_mode": saved_mode})
 
-        _assert_visibility(node, ocio_active=True)
+        assert node.get_parameter_value("color_mode") == COLOR_MODE_BASIC
+        assert node.metadata["_color_mode"] == saved_mode
+        _assert_visibility(node, ocio_active=saved_mode == COLOR_MODE_OCIO)
+
+    def test_icc_toggle_is_available_for_images_only(self, node_type: type, ocio_available: bool) -> None:
+        node = _make_node(node_type, ocio_available=ocio_available)
+
+        toggle = node.get_parameter_by_name("embed_color_profile")
+        if node_type is EXRSequenceToPreview:
+            assert toggle is None
+        else:
+            assert toggle is not None
+            assert toggle.default_value is False
+
+
+@pytest.mark.parametrize("node_type", _NODE_TYPES)
+def test_colour_mode_tooltips_use_shared_wording(node_type: type) -> None:
+    node = _make_node(node_type, ocio_available=False)
+    mode = node.get_parameter_by_name("color_mode")
+    params = node.get_parameter_by_name("color_params")
+
+    assert mode is not None
+    assert params is not None
+    assert mode.tooltip == "'basic' uses local tone mapping; 'ocio' uses the connected OCIOColorParamsArtifact."
+    assert (
+        params.tooltip
+        == "OCIO color parameters (source colorspace, display, view). Required when color_mode is 'ocio'."
+    )
+
+
+def test_read_exr_keeps_colour_controls_with_exposure() -> None:
+    node = _make_node(ReadEXR, ocio_available=False)
+    group = node.get_group_by_name_or_element_id("Color Management")
+
+    assert group is not None
+    assert [child.name for child in group.children] == [
+        "exposure",
+        "color_mode",
+        "tone_mapping",
+        "color_params",
+        "embed_color_profile",
+    ]
 
 
 @pytest.mark.parametrize("node_type", _NODE_TYPES)

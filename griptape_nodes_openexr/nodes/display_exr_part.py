@@ -7,17 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 from griptape.artifacts import ImageUrlArtifact
 from griptape_nodes.exe_types.core_types import NodeMessageResult, Parameter, ParameterMode
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
 from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
 
 from griptape_nodes_openexr.exr.channel_selection import select_alpha_channel, select_display_channels
-from griptape_nodes_openexr.exr.colour.ocio_helpers import (
-    add_color_mode_parameters,
-    handle_color_mode_change,
-    read_color_settings,
-)
+from griptape_nodes_openexr.exr.colour.color_controls import ImageColorControls
+from griptape_nodes_openexr.exr.colour.ocio_helpers import read_color_settings
 from griptape_nodes_openexr.exr.colour.tone_mapping import EV_MAX, EV_MIN
 from griptape_nodes_openexr.exr.display_window import (
     WindowFraming,
@@ -28,6 +24,7 @@ from griptape_nodes_openexr.exr.display_window import (
 from griptape_nodes_openexr.exr.exr_header_artifact import EXRPartArtifact
 from griptape_nodes_openexr.exr.rendering import render_part_png
 from griptape_nodes_openexr.exr.viewer_launcher import handle_viewer_button_click
+from griptape_nodes_openexr.reactive_parameters import ReactiveNode
 
 if TYPE_CHECKING:
     from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
@@ -35,7 +32,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("griptape_nodes")
 
 
-class DisplayEXRPart(SuccessFailureNode):
+class DisplayEXRPart(ReactiveNode):
     """Display an EXR part as an 8-bit PNG.
 
     Accepts an EXRPartArtifact, auto-selects RGB channels, applies exposure
@@ -79,16 +76,7 @@ class DisplayEXRPart(SuccessFailureNode):
 
         self._window_mode_param = add_window_mode_parameter(self)
 
-        (
-            self._color_mode_param,
-            self._tone_mapping_param,
-            self._color_params_param,
-            self._embed_color_profile_param,
-        ) = add_color_mode_parameters(
-            self,
-            color_mode_tooltip="Color management mode. 'basic' uses local tone mapping; 'ocio' uses the connected OCIOColorParamsArtifact.",
-            color_params_tooltip="OCIO color parameters artifact (source colorspace, display, view). Required when color_mode is 'ocio'.",
-        )
+        self._color = ImageColorControls.bind(self)
 
         self._image_param = Parameter(
             name="image",
@@ -120,16 +108,6 @@ class DisplayEXRPart(SuccessFailureNode):
             result_details_placeholder="Render details will appear here.",
             parameter_group_initially_collapsed=True,
         )
-
-    def after_value_set(self, parameter: Parameter, value: Any) -> None:
-        if parameter.name == self._color_mode_param.name:
-            handle_color_mode_change(
-                self,
-                value,
-                self._tone_mapping_param.name,
-                self._color_params_param.name,
-                self._embed_color_profile_param.name,
-            )
 
     def _on_open_viewer_click(
         self,
@@ -166,7 +144,7 @@ class DisplayEXRPart(SuccessFailureNode):
         ev = float(self.get_parameter_value(self._exposure_param.name) or 0.0)
         try:
             _, tone_mapping, color_params = read_color_settings(
-                self, self._color_mode_param, self._tone_mapping_param, self._color_params_param
+                self, self._color.color_mode, self._color.tone_mapping, self._color.color_params
             )
             window_mode = validate_window_mode(str(self.get_parameter_value(self._window_mode_param.name)))
             framing = WindowFraming.for_header(window_mode, part.header)
@@ -178,7 +156,7 @@ class DisplayEXRPart(SuccessFailureNode):
                 ev=ev,
                 color_params=color_params,
                 tone_mapping=tone_mapping,
-                embed_color_profile=bool(self.get_parameter_value(self._embed_color_profile_param.name)),
+                embed_color_profile=bool(self.get_parameter_value(self._color.embed_color_profile.name)),
                 framing=framing,
             )
         except (ValueError, RuntimeError) as e:

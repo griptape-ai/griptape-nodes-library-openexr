@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from griptape.artifacts import ImageUrlArtifact
 from griptape_nodes.exe_types.core_types import NodeMessageResult, Parameter, ParameterMode
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
 from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
@@ -19,12 +18,11 @@ from griptape_nodes.traits.options import Options
 from PIL import Image
 
 from griptape_nodes_openexr.exr import channel_alignment, render_limits
+from griptape_nodes_openexr.exr.colour.color_controls import ImageColorControls
 from griptape_nodes_openexr.exr.colour.icc_profiles import profile_for_tone_mapping
 from griptape_nodes_openexr.exr.colour.ocio_helpers import (
     ColorParamsProtocol,
-    add_color_mode_parameters,
     apply_color_management,
-    handle_color_mode_change,
     read_color_settings,
 )
 from griptape_nodes_openexr.exr.colour.tone_mapping import (
@@ -47,6 +45,7 @@ from griptape_nodes_openexr.exr.exr_header_artifact import EXRChannelArtifact
 from griptape_nodes_openexr.exr.exr_io import load_slot_sources
 from griptape_nodes_openexr.exr.rendering import ndarray_to_png
 from griptape_nodes_openexr.exr.viewer_launcher import handle_viewer_button_click
+from griptape_nodes_openexr.reactive_parameters import ReactiveNode
 
 if TYPE_CHECKING:
     from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
@@ -57,7 +56,7 @@ _EV_MIN = -10.0
 _EV_MAX = 10.0
 
 
-class DisplayEXRChannel(SuccessFailureNode):
+class DisplayEXRChannel(ReactiveNode):
     """Combine 1–4 EXR channel artifacts into an 8-bit PNG (RGB or RGBA).
 
     Each of the R, G, B, A input slots accepts an optional EXRChannelArtifact.
@@ -153,12 +152,7 @@ class DisplayEXRChannel(SuccessFailureNode):
         self._frame_reference_param.add_trait(Options(choices=channel_alignment.REFERENCE_CHOICES, allow_custom=True))
         self.add_parameter(self._frame_reference_param)
 
-        (
-            self._color_mode_param,
-            self._tone_mapping_param,
-            self._color_params_param,
-            self._embed_color_profile_param,
-        ) = add_color_mode_parameters(self)
+        self._color = ImageColorControls.bind(self)
 
         # TODO(DH): Add some preset backgrounds, "black"/"magenta"/"checkerboard"/"custom" when selecting custom,
         # the "background" input would be revealed.
@@ -202,16 +196,6 @@ class DisplayEXRChannel(SuccessFailureNode):
             parameter_group_initially_collapsed=True,
         )
 
-    def after_value_set(self, parameter: Parameter, value: Any) -> None:
-        if parameter.name == self._color_mode_param.name:
-            handle_color_mode_change(
-                self,
-                value,
-                self._tone_mapping_param.name,
-                self._color_params_param.name,
-                self._embed_color_profile_param.name,
-            )
-
     def _on_open_viewer_click(
         self,
         button: Button,
@@ -251,10 +235,10 @@ class DisplayEXRChannel(SuccessFailureNode):
         alignment_policy = str(self.get_parameter_value(self._alignment_param.name))
         frame_reference = str(self.get_parameter_value(self._frame_reference_param.name))
         ev = float(self.get_parameter_value(self._exposure_param.name) or 0.0)
-        embed_color_profile = bool(self.get_parameter_value(self._embed_color_profile_param.name))
+        embed_color_profile = bool(self.get_parameter_value(self._color.embed_color_profile.name))
         try:
             _, tone_mapping, color_params = read_color_settings(
-                self, self._color_mode_param, self._tone_mapping_param, self._color_params_param
+                self, self._color.color_mode, self._color.tone_mapping, self._color.color_params
             )
             channel_alignment.resolve_reference(all_slots, alignment_policy, frame_reference, window_mode)
             limit = render_limits.get_render_limit()
