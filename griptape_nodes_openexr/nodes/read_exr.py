@@ -18,6 +18,7 @@ from griptape_nodes.exe_types.param_components.project_file_parameter import Pro
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
 from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
+from griptape_nodes.files.file import FileLoadError
 from griptape_nodes.retained_mode.events.artifact_events import (
     GetPreviewForArtifactRequest,
     PreviewGenerationPolicy,
@@ -48,10 +49,12 @@ from griptape_nodes_openexr.exr.display_window import (
 )
 from griptape_nodes_openexr.exr.exr_header_artifact import EXRChannelArtifact, EXRPartArtifact
 from griptape_nodes_openexr.exr.exr_io import scan_exr_header
+from griptape_nodes_openexr.exr.header_metadata import header_metadata_parameters, header_metadata_values
 from griptape_nodes_openexr.exr.rendering import render_part_png
 from griptape_nodes_openexr.exr.sequence_helpers import resolve_sequence_path, sequence_path_parameter
 from griptape_nodes_openexr.exr.viewer_launcher import handle_viewer_button_click
 from griptape_nodes_openexr.reactive_parameters import (
+    BackgroundBinding,
     Choice,
     ChoiceUpdate,
     IntegerSliderUpdate,
@@ -148,6 +151,36 @@ class _FramePlan:
 
 
 @dataclass(frozen=True)
+class _HeaderSelection:
+    scan: ScanState
+    path: str
+    part_index: int
+
+    @property
+    def key(self) -> tuple[int, str, int]:
+        return id(self.scan), self.path, self.part_index
+
+    def read(self) -> EXRData:
+        if self.path == self.scan.sequence.entries[0].path:
+            return self.scan.exr_data
+        return _read_source_header(self.path)
+
+    def part_in(self, data: EXRData) -> EXRPart | None:
+        if self.part_index >= len(data.parts):
+            return None
+        part = data.parts[self.part_index]
+        # A missing part shifts later parts. Match the index and the original name.
+        return part if part.header.name == self.scan.exr_data.parts[self.part_index].header.name else None
+
+
+@dataclass(frozen=True)
+class _InspectedHeader:
+    selection: _HeaderSelection
+    stamp: tuple[int, int] | None
+    data: EXRData
+
+
+@dataclass(frozen=True)
 class RenderState:
     """A completed render: its cache key, the outputs it published, and its source file.
 
@@ -182,6 +215,8 @@ class ReadEXR(ReactiveNode):
         # Keyed on the resolved path, so a frame scrub reuses the scan.
         self._scan: ScanState | None = None
         self._render: RenderState | None = None
+        self._inspected_header: _InspectedHeader | None = None
+        self._settling_selectors = False
 
         self._path_param = sequence_path_parameter("path")
         self.add_parameter(self._path_param)
@@ -332,6 +367,22 @@ class ReadEXR(ReactiveNode):
                 allowed_modes={ParameterMode.OUTPUT},
             )
         self.add_node_element(info_group)
+        metadata_group = ParameterGroup(name="Header Metadata", ui_options={"collapsed": True})
+        self.add_node_element(metadata_group)
+        for parameter in header_metadata_parameters():
+            parameter.parent_element_name = metadata_group.name
+            self.add_parameter(parameter)
+        self._live_header = BackgroundBinding(
+            self._header_selection_key,
+            work=self._inspect_header,
+            apply=self._apply_inspected_header,
+            key=lambda selection: selection.key,
+            snapshot=None,
+            on_error=self._log_header_inspection_failure,
+        )
+        self.observe_value_changes(self._path_param, self._invalidate_header_for_new_path)
+        self.observe_value_changes(self._selectors.part_name, self._refresh_live_header)
+        self.observe_value_changes(self._frame_param, self._refresh_live_header)
         # Cleared together on failure; see _on_fail.
         self._info_params = (
             self._image_width_param,
@@ -364,9 +415,11 @@ class ReadEXR(ReactiveNode):
     async def wait_for_pending_scan(self) -> None:
         """Wait for live scanning and preview; execution resolves the path independently."""
         await self._live_scan.wait()
+        await self._live_header.wait()
 
     def _apply_live_scan(self, scanned: ScanState | _Unchanged | str | None) -> Callable[[], None] | None:
         accepted = self._adopt_scan_result(scanned)
+        self._refresh_live_header()
         if accepted is None:
             return None
         # Capture the accepted source before dispatching the preview.
@@ -374,6 +427,8 @@ class ReadEXR(ReactiveNode):
 
     def _log_live_scan_failure(self, raw_path: Any, error: Exception) -> None:
         logger.warning("ReadEXR '%s': failed to scan '%s'", self.name, raw_path, exc_info=error)
+        self._clear_scan()
+        self._refresh_live_header()
 
     def _adopt_scan_result(self, scanned: ScanState | _Unchanged | str | None) -> ScanState | None:
         """Adopt a fresh scan or clear caches when the current source did not resolve."""
@@ -392,6 +447,7 @@ class ReadEXR(ReactiveNode):
     def _clear_scan(self) -> None:
         self._scan = None
         self._render = None
+        self._inspected_header = None
 
     def _scan_blocking(self, raw_path: Any) -> ScanState | _Unchanged | str | None:
         """Resolve `raw_path` and read its first entry's header.
@@ -428,17 +484,22 @@ class ReadEXR(ReactiveNode):
         return ScanState(
             key=key,
             sequence=sequence,
-            exr_data=scan_exr_header(sequence.entries[0].path, header_only=True),
+            exr_data=_read_source_header(sequence.entries[0].path),
             source_stamp=source_stamp,
         )
 
     def _adopt_scan(self, scan: ScanState) -> None:
         """Install a completed scan and refresh the UI from it."""
         self._scan = scan
+        self._inspected_header = None
         # Any cached render belongs to the file that just went away.
         self._render = None
 
-        self._apply_scan_to_ui(scan.sequence, scan.exr_data)
+        self._settling_selectors = True
+        try:
+            self._apply_scan_to_ui(scan.sequence, scan.exr_data)
+        finally:
+            self._settling_selectors = False
 
     async def _arefresh_scan(self, raw_path: Any) -> str | None:
         """Scan off the event loop, adopt the result and return any diagnostic."""
@@ -473,6 +534,55 @@ class ReadEXR(ReactiveNode):
         # ParameterInt uses 0 for an unset frame. See _select_entry.
         if is_sequence and not self.get_parameter_value(self._frame_param.name):
             self.set_parameter_value(self._frame_param.name, sequence.first, emit_change=False)
+
+    def _invalidate_header_for_new_path(self) -> None:
+        # An inline path scan may already have refreshed metadata for this path.
+        if self._scan is None or self._scan.key != _scan_key_for(self.get_parameter_value(self._path_param.name)):
+            self._refresh_live_header()
+
+    def _header_selection(self) -> _HeaderSelection | None:
+        scan = self._scan
+        if scan is None or scan.key != _scan_key_for(self.get_parameter_value(self._path_param.name)):
+            return None
+        entry, _ = self._select_entry(scan.sequence, is_sequence=len(scan.sequence.entries) > 1)
+        part_name = str(self.get_parameter_value(self._selectors.part_name.name) or "")
+        index = _part_index_for(scan.exr_data, part_name)
+        if entry is None or index is None:
+            return None
+        return _HeaderSelection(scan, entry.path, index)
+
+    def _header_selection_key(self) -> tuple[int, str, int] | None:
+        selection = self._header_selection()
+        return selection.key if selection is not None else None
+
+    def _refresh_live_header(self) -> None:
+        if self._settling_selectors:
+            return
+        selection = self._header_selection()
+        if selection is None or selection.path == selection.scan.sequence.entries[0].path:
+            self._live_header.cancel()
+            part = selection.part_in(selection.scan.exr_data) if selection is not None else None
+            self._publish_header_metadata(part)
+        else:
+            self._live_header.start(selection)
+
+    @staticmethod
+    def _inspect_header(selection: _HeaderSelection) -> _InspectedHeader:
+        # Stamp before reading so an in-place rewrite invalidates the cached header.
+        stamp = _file_stamp(selection.path)
+        return _InspectedHeader(selection, stamp, selection.read())
+
+    def _apply_inspected_header(self, header: _InspectedHeader) -> None:
+        self._inspected_header = header
+        self._publish_header_metadata(header.selection.part_in(header.data))
+
+    def _log_header_inspection_failure(self, selection: _HeaderSelection, error: Exception) -> None:
+        logger.warning("ReadEXR '%s': failed to inspect '%s'", self.name, selection.path, exc_info=error)
+        self._publish_header_metadata(None)
+
+    def _publish_header_metadata(self, part: EXRPart | None) -> None:
+        for name, value in header_metadata_values(part.header if part is not None else None).items():
+            self.publish_update_to_parameter(name, value)
 
     def _layers_for_part(self, part_name: str) -> ChoiceUpdate | None:
         """Derive the layer control from the cached header for the selected part."""
@@ -546,6 +656,8 @@ class ReadEXR(ReactiveNode):
         # which is worse than publishing nothing.
         for parameter in self._info_params:
             self.parameter_output_values[parameter.name] = 0
+        self._live_header.cancel()
+        self._publish_header_metadata(None)
         self._set_status_results(was_successful=False, result_details=details)
 
     # ------------------------------------------------------------------
@@ -591,7 +703,7 @@ class ReadEXR(ReactiveNode):
             self._set_status_results(was_successful=True, result_details=details)
             return
 
-        plan = await self._aread_frame_header(scan, plan)
+        plan = await self._aread_frame_header(scan, plan, render_key.source_stamp)
         if plan is None:
             return
 
@@ -728,30 +840,27 @@ class ReadEXR(ReactiveNode):
             color_params=_color_params_key(plan.color_params),
         )
 
-    async def _aread_frame_header(self, scan: ScanState, plan: _FramePlan) -> _FramePlan | None:
-        """Re-read the header of a frame that is not frame 1, and re-aim the plan at it.
-
-        The cached scan is frame 1's header, which drives the dropdowns. Each frame
-        carries its own data window and channel list, so the frame being read supplies
-        its own. Returns None after calling `_on_fail`.
-        """
+    async def _aread_frame_header(self, scan: ScanState, plan: _FramePlan, stamp: tuple[int, int]) -> _FramePlan | None:
+        """Read the actual frame, reusing a live inspection of the same file version."""
         if plan.entry.path == scan.sequence.entries[0].path:
             return plan
 
-        try:
-            frame_data = await to_thread(scan_exr_header, plan.entry.path, header_only=True)
-        except (ValueError, RuntimeError) as e:
-            self._on_fail(f"Failed to read the header of{plan.frame_note}: {e}")
-            return None
+        selection = _HeaderSelection(scan, plan.entry.path, plan.part_index)
+        cached = self._inspected_header
+        if cached is not None and cached.selection.key == selection.key and cached.stamp == stamp:
+            frame_data = cached.data
+        else:
+            try:
+                frame_data = await to_thread(selection.read)
+            except (ValueError, RuntimeError) as e:
+                self._on_fail(f"Failed to read the header of{plan.frame_note}: {e}")
+                return None
 
-        # Matched by name as well as index: a frame that drops a part shifts the ones
-        # after it, and reading by index alone would render the wrong one.
-        part_index = plan.part_index
-        if part_index >= len(frame_data.parts) or frame_data.parts[part_index].header.name != plan.part.header.name:
+        part = selection.part_in(frame_data)
+        if part is None:
             self._on_fail(f"Part '{plan.part_name}' is not in{plan.frame_note}")
             return None
-
-        return replace(plan, exr_data=frame_data, part=frame_data.parts[part_index])
+        return replace(plan, exr_data=frame_data, part=part)
 
     def _select_channels(self, plan: _FramePlan) -> tuple[list[str], str | None] | None:
         """Pick the channels to display. Returns None after calling `_on_fail`."""
@@ -835,6 +944,7 @@ class ReadEXR(ReactiveNode):
             self._image_height_param.name: height,
             self._part_count_param.name: len(plan.exr_data.parts),
             self._channel_count_param.name: len(part.channels),
+            **header_metadata_values(part.header),
         }
 
     def _render_png(  # noqa: PLR0913, PLR0917
@@ -869,6 +979,7 @@ class ReadEXR(ReactiveNode):
 
     def _emit_render(self, outputs: dict[str, Any]) -> None:
         """Publish a render's outputs, whether it was just computed or came from the cache."""
+        self._live_header.cancel()
         for name, value in outputs.items():
             self.parameter_output_values[name] = value
         self.publish_update_to_parameter(self._image_param.name, outputs[self._image_param.name])
@@ -953,6 +1064,13 @@ def _color_params_key(color_params: ColorParamsProtocol | None) -> tuple | None:
         getattr(color_params, "view", None),
         getattr(color_params, "config_path", None),
     )
+
+
+def _read_source_header(path: str) -> EXRData:
+    try:
+        return scan_exr_header(path, header_only=True)
+    except FileLoadError as error:
+        raise RuntimeError(str(error)) from error
 
 
 def _snapshot_path(raw_path: Any) -> Any:

@@ -214,6 +214,23 @@ class TestSinglePartFile:
         assert node.parameter_output_values["channel_count"] == len(expected.parts[0].channels)
 
 
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("tiled.exr", {"storage_type": "tiledimage"}),
+        ("overscan.exr", {"data_window": "-8,-8 - 55,55", "display_window": "0,0 - 63,63"}),
+        ("custom_attributes.exr", {"software": "generate_fixtures.py v1.0"}),
+    ],
+)
+def test_live_header_metadata_matches_real_file(engine: _Engine, filename: str, expected: dict[str, str]) -> None:
+    node = _make_node()
+    node.set_parameter_value("path", str(DATA / filename))
+
+    assert {key: node.parameter_output_values[key] for key in expected} == expected
+    assert node.parameter_output_values.get("image") is None
+    assert engine.written == []
+
+
 class TestMultiPartFile:
     def test_part_dropdown_lists_the_real_part_names(self, engine: _Engine) -> None:
         node = _make_node()

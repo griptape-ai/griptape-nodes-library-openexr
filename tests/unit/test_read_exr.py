@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import time
@@ -1148,6 +1149,153 @@ class TestFrameRangeReset:
         # the old sequence's range on it is just stale state.
         assert node._frame_param.min_val == _DEFAULT_FRAME_MIN
         assert node._frame_param.max_val == _DEFAULT_FRAME_MAX
+
+
+class TestHeaderMetadata:
+    def test_fixed_outputs_exist_before_a_source_is_read(self, harness: _Harness) -> None:
+        node = _make_node()
+        group = node.get_group_by_name_or_element_id("Header Metadata")
+
+        assert group is not None
+        assert group.ui_options["collapsed"] is True
+        parameters = group.find_elements_by_type(Parameter)
+        assert {parameter.name: parameter.output_type for parameter in parameters} == {
+            "compression": "str",
+            "storage_type": "str",
+            "pixel_aspect_ratio": "float",
+            "data_window": "str",
+            "display_window": "str",
+            "time_code": "str",
+            "software": "str",
+            "owner": "str",
+            "chromaticities": "str",
+            "custom_attributes": "str",
+        }
+        assert all(
+            parameter.allowed_modes == {ParameterMode.OUTPUT} and not parameter.settable for parameter in parameters
+        )
+        assert harness.scan_calls == []
+
+    def test_live_metadata_follows_selected_part_and_clears_on_missing_source(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        beauty = _make_part("beauty")
+        depth = _make_part("depth", ("Z",))
+        beauty.header.owner = "lighting"
+        depth.header.custom = {"a.b": "depth", "a_b": float("inf")}
+        harness.exr_data = _make_exr_data(beauty, depth)
+        node = _make_node()
+        node.set_parameter_value("path", str(_single_file(tmp_path)))
+        assert node.parameter_output_values["owner"] == "lighting"
+
+        node.set_parameter_value("part_name", "1: depth")
+
+        assert node.parameter_output_values["owner"] == ""
+        assert node.parameter_output_values["compression"] == "ZIP_COMPRESSION"
+        assert json.loads(node.parameter_output_values["custom_attributes"]) == {"a.b": "depth", "a_b": "Infinity"}
+        assert harness.load_calls == []
+        assert len(harness.scan_calls) == 1
+
+        node.set_parameter_value("path", "")
+
+        assert node.parameter_output_values["compression"] == ""
+        assert node.parameter_output_values["custom_attributes"] == "{}"
+
+        node.set_parameter_value("path", str(_single_file(tmp_path)))
+        assert node.get_parameter_value("part_name") == "1: depth"
+        assert json.loads(node.parameter_output_values["custom_attributes"]) == {"a.b": "depth", "a_b": "Infinity"}
+        node.set_parameter_value("part_name", "0: beauty")
+        assert node.parameter_output_values["owner"] == "lighting"
+        assert node.parameter_output_values["custom_attributes"] == "{}"
+
+    @pytest.mark.asyncio
+    async def test_live_metadata_follows_frame_and_ignores_a_superseded_header(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        first, slow, latest = _frames(tmp_path, range(1001, 1004))
+        for path in (first, slow, latest):
+            part = _make_part("beauty")
+            part.header.owner = path.stem
+            harness.exr_data_by_path[str(path)] = _make_exr_data(part)
+        node = _make_node()
+        node.set_parameter_value("path", _make_sequence([first, slow, latest], start=1001))
+        await node.wait_for_pending_scan()
+        assert node.parameter_output_values["owner"] == first.stem
+
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def read_header(path: str, *, header_only: bool = True) -> EXRData:
+            if path == str(slow):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(timeout=5):
+                    raise RuntimeError("Test did not release the header read")
+            return harness.scan_exr_header(path, header_only=header_only)
+
+        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=read_header):
+            node.set_parameter_value("frame", 1002)
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                waiter = asyncio.create_task(node.wait_for_pending_scan())
+                await asyncio.sleep(0)
+                node.set_parameter_value("frame", 1003)
+                await node.wait_for_pending_scan()
+            finally:
+                release.set()
+            await _await_scan_or_supersession(waiter)
+
+        assert node.parameter_output_values["owner"] == latest.stem
+        assert harness.load_calls == []
+        assert threading.get_ident() not in harness.scan_threads
+
+    def test_an_unreadable_selected_frame_clears_live_metadata(self, harness: _Harness, tmp_path: Path) -> None:
+        first, later = _frames(tmp_path, range(1001, 1003))
+        part = _make_part()
+        part.header.owner = "first frame"
+        harness.exr_data = _make_exr_data(part)
+        node = _make_node()
+        node.set_parameter_value("path", _make_sequence([first, later], start=1001))
+        assert node.parameter_output_values["owner"] == "first frame"
+
+        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=RuntimeError("unreadable frame")):
+            node.set_parameter_value("frame", 1002)
+
+        assert node.parameter_output_values["owner"] == ""
+        assert node.parameter_output_values["custom_attributes"] == "{}"
+        assert harness.load_calls == []
+
+    def test_execution_publishes_actual_frame_metadata_again_on_cache_hit(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        first, later = _frames(tmp_path, range(1001, 1003))
+        part = _make_part()
+        part.header.owner = "later frame"
+        part.header.custom = {"shot": 42}
+        harness.exr_data_by_path[str(later)] = _make_exr_data(part)
+        node = _make_node()
+        node.set_parameter_value("path", _make_sequence([first, later], start=1001), initial_setup=True)
+        node.set_parameter_value("frame", 1002, initial_setup=True)
+        assert harness.scan_calls == []
+
+        asyncio.run(node.aprocess())
+
+        assert _was_successful(node) is True, _result_details(node)
+        assert node.parameter_output_values["owner"] == "later frame"
+        assert json.loads(node.parameter_output_values["custom_attributes"]) == {"shot": 42}
+        loads = len(harness.load_calls)
+        node.parameter_output_values.silent_clear()
+        asyncio.run(node.aprocess())
+
+        assert len(harness.load_calls) == loads
+        assert node.parameter_output_values["owner"] == "later frame"
+
+        node.set_parameter_value("path", "", initial_setup=True)
+        asyncio.run(node.aprocess())
+
+        assert _was_successful(node) is False
+        assert node.parameter_output_values["owner"] == ""
+        assert node.parameter_output_values["custom_attributes"] == "{}"
 
 
 class TestPreview:

@@ -40,6 +40,19 @@ An **Open in external viewer** button opens the source EXR in a configured HDR v
 
 The `image` output is a rendered 8-bit PNG rather than the `.exr` itself, because the standard library's image nodes cannot open an EXR and have no float or greater-than-8-bit path. The float data travels on `part` and `channels` instead, so a downstream **Display EXR Channel** still gets the real pixels.
 
+The collapsed **Header Metadata** group exposes connectable outputs for the selected part and frame:
+
+| Parameter                          | Type    | Description                                                 |
+| ---------------------------------- | ------- | ----------------------------------------------------------- |
+| `compression` / `storage_type`     | `str`   | EXR compression and storage type                            |
+| `pixel_aspect_ratio`               | `float` | Pixel width divided by pixel height                         |
+| `data_window` / `display_window`   | `str`   | Source bounds as `xmin,ymin - xmax,ymax`                    |
+| `time_code` / `software` / `owner` | `str`   | Header text; empty when absent                              |
+| `chromaticities`                   | `str`   | Colour primaries and white point as JSON; empty when absent |
+| `custom_attributes`                | `str`   | Non-standard header attributes as JSON; `{}` when absent    |
+
+The header values refresh when you select a source, part or frame, without rendering an image. When the node runs, these outputs describe the source header of the frame it read. The ports are available for connections even when the source is unavailable.
+
 ## Load EXR
 
 **Deprecated.** Use **Read EXR** for new file-reading workflows. Load EXR remains available while missing functionality is migrated, with no scheduled removal release. See the [migration guide](migration.md).

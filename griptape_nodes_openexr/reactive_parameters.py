@@ -255,7 +255,7 @@ class BackgroundBinding[Input, Output]:
 
     def __init__(
         self,
-        current_value: Callable[[], Input],
+        current_key: Callable[[], object],
         *,
         work: Callable[[Input], Output],
         apply: Callable[[Output], Callable[[], None] | None],
@@ -263,7 +263,7 @@ class BackgroundBinding[Input, Output]:
         snapshot: Callable[[Input], Input] | None,
         on_error: Callable[[Input, Exception], None] | None,
     ) -> None:
-        self._current_value = current_value
+        self._current_key = current_key
         self._work = work
         self._apply = apply
         self._key = key
@@ -272,14 +272,17 @@ class BackgroundBinding[Input, Output]:
         self._generation = 0
         self._pending: asyncio.Task[None] | None = None
 
-    def start(self, value: Input) -> None:
-        """Supersede the previous request and capture this edit's input."""
+    def cancel(self) -> None:
+        """Invalidate the current result and cancel its task, if any."""
         self._generation += 1
         previous = self._pending
         self._pending = None
         if previous is not None and not previous.done():
             previous.cancel()
 
+    def start(self, value: Input) -> None:
+        """Supersede the previous request and capture this edit's input."""
+        self.cancel()
         captured = self._snapshot(value) if self._snapshot is not None else value
         key = self._key(captured)
         generation = self._generation
@@ -297,7 +300,7 @@ class BackgroundBinding[Input, Output]:
             await asyncio.shield(self._pending)
 
     def _is_current(self, key: object, generation: int) -> bool:
-        return generation == self._generation and key == self._key(self._current_value())
+        return generation == self._generation and key == self._current_key()
 
     def _apply_if_current(self, result: Output, key: object, generation: int) -> Callable[[], None] | None:
         if not self._is_current(key, generation):
@@ -345,12 +348,22 @@ class ReactiveNode(SuccessFailureNode):
 
     def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
         self._reactive_updates: dict[str, Callable[[Any], None]] = {}
+        self._value_observers: dict[str, list[Callable[[], None]]] = {}
         super().__init__(name, metadata)
 
     def after_value_set(self, parameter: Parameter, value: Any) -> None:
         super().after_value_set(parameter, value)
         if update := self._reactive_updates.get(parameter.name):
             update(value)
+        for observer in self._value_observers.get(parameter.name, ()):
+            observer()
+
+    def observe_value_changes(self, parameter: Parameter, callback: Callable[[], None]) -> None:
+        """Run a callback after any bound rule for an existing parameter's live edit."""
+        if self.get_parameter_by_name(parameter.name) is not parameter:
+            msg = f"'{parameter.name}' must be registered before observing it."
+            raise ValueError(msg)
+        self._value_observers.setdefault(parameter.name, []).append(callback)
 
     def bind_background[Input, Output](
         self,
@@ -367,7 +380,7 @@ class ReactiveNode(SuccessFailureNode):
             msg = f"'{parameter.name}' must be registered and have no existing reactive binding."
             raise ValueError(msg)
         binding = BackgroundBinding(
-            lambda: self.get_parameter_value(parameter.name),
+            lambda: key(self.get_parameter_value(parameter.name)),
             work=work,
             apply=apply,
             key=key,
