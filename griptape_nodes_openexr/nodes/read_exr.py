@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
+from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from griptape.artifacts import ImageUrlArtifact
@@ -22,7 +24,6 @@ from griptape_nodes.retained_mode.events.artifact_events import (
 )
 from griptape_nodes.retained_mode.events.project_events import MacroPath
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-from griptape_nodes.traits.options import Options
 from griptape_nodes.utils.async_utils import to_thread
 
 from griptape_nodes_openexr.exr.channel_selection import (
@@ -50,7 +51,13 @@ from griptape_nodes_openexr.exr.exr_io import scan_exr_header
 from griptape_nodes_openexr.exr.rendering import render_part_png
 from griptape_nodes_openexr.exr.sequence_helpers import resolve_sequence_path, sequence_path_parameter
 from griptape_nodes_openexr.exr.viewer_launcher import handle_viewer_button_click
-from griptape_nodes_openexr.reactive_parameters import Choice, ChoiceUpdate, ReactiveNode, ReactiveParameters
+from griptape_nodes_openexr.reactive_parameters import (
+    Choice,
+    ChoiceUpdate,
+    IntegerSliderUpdate,
+    ReactiveNode,
+    ReactiveParameters,
+)
 
 if TYPE_CHECKING:
     from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
@@ -175,13 +182,19 @@ class ReadEXR(ReactiveNode):
         # Keyed on the resolved path, so a frame scrub reuses the scan.
         self._scan: ScanState | None = None
         self._render: RenderState | None = None
-        # The after_value_set scan runs as a background task so the setter can return.
-        self._pending_scan: asyncio.Task | None = None
 
         self._path_param = sequence_path_parameter("path")
         self.add_parameter(self._path_param)
 
         self._selectors = PartSelectors.bind(self)
+        self._live_scan = self.bind_background(
+            self._path_param,
+            work=self._scan_blocking,
+            apply=self._apply_live_scan,
+            key=_scan_key_for,
+            snapshot=_snapshot_path,
+            on_error=self._log_live_scan_failure,
+        )
 
         self._frame_param = ParameterInt(
             name="frame",
@@ -348,91 +361,29 @@ class ReadEXR(ReactiveNode):
     # Value hooks
     # ------------------------------------------------------------------
 
-    def after_value_set(self, parameter: Parameter, value: Any) -> None:
-        super().after_value_set(parameter, value)
-
-        if parameter.name == self._path_param.name:
-            # A live-preview optimisation only. after_value_set is skipped on workflow
-            # load and unreliable under parallel execution, so aprocess scans on a miss
-            # rather than relying on this having run.
-            #
-            # The handler for SetParameterValueRequest is synchronous, so whatever happens
-            # here happens on the engine's event loop. Scanning a 4K header takes about
-            # 1.8s and the preview request blocks until the provider returns, so both go
-            # to a worker thread and the setter returns immediately. The scan result is
-            # adopted back on the loop in between, so node state is only written there.
-            if _running_loop() is None:
-                # Bootstrap and worker threads have no loop to protect. Scanning inline
-                # keeps the dropdowns populated for callers that set values that way.
-                self._scan_and_preview(value)
-                return
-            previous = self._pending_scan
-            if previous is not None and not previous.done():
-                # Superseded. Cancelling stops it adopting; the scan already on a worker
-                # thread runs to completion and its result is dropped.
-                previous.cancel()
-            self._pending_scan = asyncio.ensure_future(self._ascan_and_preview(value))
-
     async def wait_for_pending_scan(self) -> None:
-        """Await the background scan started by `after_value_set`, if one is running.
+        """Wait for live scanning and preview; execution resolves the path independently."""
+        await self._live_scan.wait()
 
-        Exists for tests and for anything that needs the dropdowns populated before it
-        reads them. Execution does not need it: `aprocess` scans on a cache miss.
-        """
-        task = self._pending_scan
-        if task is not None:
-            self._pending_scan = None
-            await asyncio.shield(task)
+    def _apply_live_scan(self, scanned: ScanState | _Unchanged | str | None) -> Callable[[], None] | None:
+        accepted = self._adopt_scan_result(scanned)
+        if accepted is None:
+            return None
+        # Capture the accepted source before dispatching the preview.
+        return partial(self._request_canvas_preview, accepted.sequence.entries[0].path)
 
-    async def _ascan_and_preview(self, raw_path: Any) -> None:
-        """Scan and request a canvas preview, with only the blocking calls off the loop.
+    def _log_live_scan_failure(self, raw_path: Any, error: Exception) -> None:
+        logger.warning("ReadEXR '%s': failed to scan '%s'", self.name, raw_path, exc_info=error)
 
-        Swallows its own failures: a bad path must not break the value being set.
-        """
-        try:
-            scanned = await to_thread(self._scan_blocking, raw_path)
-        except Exception:
-            logger.warning("ReadEXR '%s': failed to scan '%s'", self.name, raw_path, exc_info=True)
-            return
-        if not self._adopt_if_current(raw_path, scanned):
-            return
-        await to_thread(self._request_canvas_preview)
-
-    def _scan_and_preview(self, raw_path: Any) -> None:
-        """Scan and request a canvas preview inline, for callers with no event loop.
-
-        Swallows its own failures: a bad path must not break the value being set.
-        """
-        try:
-            scanned = self._scan_blocking(raw_path)
-        except Exception:
-            logger.warning("ReadEXR '%s': failed to scan '%s'", self.name, raw_path, exc_info=True)
-            return
-        if not self._adopt_if_current(raw_path, scanned):
-            return
-        self._request_canvas_preview()
-
-    def _adopt_if_current(self, raw_path: Any, scanned: ScanState | _Unchanged | str | None) -> bool:
-        """Install a scan result, unless `path` has moved on since the scan started.
-
-        Clicking through the file picker starts a scan per click, and they finish in
-        whatever order the files take to read. Without this check a slow earlier scan
-        lands after a fast later one and leaves the node describing a file the user has
-        already navigated away from.
-        """
-        wanted = _scan_key_for(self.get_parameter_value(self._path_param.name))
-        if _scan_key_for(raw_path) != wanted:
-            logger.debug("ReadEXR '%s': discarding a superseded scan of '%s'", self.name, raw_path)
-            return False
+    def _adopt_scan_result(self, scanned: ScanState | _Unchanged | str | None) -> ScanState | None:
+        """Adopt a fresh scan or clear caches when the current source did not resolve."""
         if isinstance(scanned, _Unchanged):
-            return False
+            return None
         if scanned is None or isinstance(scanned, str):
-            # Nothing resolved for the path the node is currently pointing at, so any
-            # cached scan and render describe a file it has navigated away from.
             self._clear_scan()
-            return False
+            return None
         self._adopt_scan(scanned)
-        return True
+        return scanned
 
     # ------------------------------------------------------------------
     # Scanning
@@ -491,42 +442,37 @@ class ReadEXR(ReactiveNode):
 
     async def _arefresh_scan(self, raw_path: Any) -> str | None:
         """Scan off the event loop, adopt the result and return any diagnostic."""
+        key = _scan_key_for(raw_path)
         scanned = await to_thread(self._scan_blocking, raw_path)
-        self._adopt_if_current(raw_path, scanned)
+        if key == _scan_key_for(self.get_parameter_value(self._path_param.name)):
+            self._adopt_scan_result(scanned)
         return scanned if isinstance(scanned, str) else None
 
     def _apply_scan_to_ui(self, sequence: Sequence, exr_data: EXRData) -> None:
         """Populate the dropdowns and the frame slider range from a fresh scan."""
         part_choices = _part_choices_for(exr_data)
-        part_parameter = self._selectors.part_name
-        _set_choices(part_parameter, part_choices)
-        current_part = self.get_parameter_value(part_parameter.name)
-        self._set_hidden(part_parameter, hidden=len(part_choices) <= 1)
-        if current_part not in part_choices:
-            self.set_parameter_value(part_parameter.name, part_choices[0], emit_change=False)
-        else:
+        part_changed = self._selectors.apply_choice_update(
+            ChoiceUpdate(
+                target="part_name",
+                choices=tuple(part_choices),
+                fallback=part_choices[0],
+                visible=len(part_choices) > 1,
+            )
+        )
+        if not part_changed:
             # A new header can change the layers while keeping the selected part name.
-            self._selectors.refresh(part_parameter.name)
+            self._selectors.refresh(self._selectors.part_name.name)
 
         is_sequence = len(sequence.entries) > 1
-        self._set_hidden(self._frame_param, hidden=not is_sequence)
-        if is_sequence:
-            self._frame_param.min_val = sequence.first
-            self._frame_param.max_val = sequence.last
-            # Falsy means unset. ParameterInt's converter turns None and "" into 0 and
-            # the default is 0, so 0 is the only falsy value that reaches here and an
-            # explicit frame 0 cannot be told apart from an untouched slider. See
-            # _select_entry for why that costs nothing.
-            if not self.get_parameter_value(self._frame_param.name):
-                self.set_parameter_value(self._frame_param.name, sequence.first, emit_change=False)
-        else:
-            # Back to the placeholder range rather than keeping the last sequence's.
-            self._frame_param.min_val = _DEFAULT_FRAME_MIN
-            self._frame_param.max_val = _DEFAULT_FRAME_MAX
-        # Reasserted rather than assumed: the range setters rebuild the Slider trait,
-        # and losing soft limits would let a loop-driven frame outside the range abort
-        # the run.
-        self._frame_param.soft_limits = True
+        IntegerSliderUpdate(
+            minimum=sequence.first if is_sequence else _DEFAULT_FRAME_MIN,
+            maximum=sequence.last if is_sequence else _DEFAULT_FRAME_MAX,
+            visible=is_sequence,
+            soft_limits=True,
+        ).apply(self._frame_param)
+        # ParameterInt uses 0 for an unset frame. See _select_entry.
+        if is_sequence and not self.get_parameter_value(self._frame_param.name):
+            self.set_parameter_value(self._frame_param.name, sequence.first, emit_change=False)
 
     def _layers_for_part(self, part_name: str) -> ChoiceUpdate | None:
         """Derive the layer control from the cached header for the selected part."""
@@ -543,21 +489,12 @@ class ReadEXR(ReactiveNode):
             visible=len(choices) > 1,
         )
 
-    def _request_canvas_preview(self) -> None:
-        """Ask the engine for a cheap provider preview of the scanned file.
-
-        Skipped when `frame` is connection-driven: a loop is iterating and nobody
-        is watching the canvas. A failure degrades to no preview.
-        """
+    def _request_canvas_preview(self, source_path: str) -> None:
+        """Request a provider preview for the source accepted by the live scan."""
         if self._param_has_incoming_connection(self._frame_param.name):
             return
-        scan = self._scan
-        if scan is None or not scan.sequence.entries:
-            return
-        sequence = scan.sequence
-
         try:
-            macro_path = MacroPath(ParsedMacro(sequence.entries[0].path), {})
+            macro_path = MacroPath(ParsedMacro(source_path), {})
         except MacroSyntaxError:
             logger.debug("ReadEXR '%s': path is not a usable macro, skipping preview", self.name)
             return
@@ -586,12 +523,6 @@ class ReadEXR(ReactiveNode):
             return []
         part = _part_for(self._scan.exr_data, self.get_parameter_value(self._selectors.part_name.name))
         return list_layers([channel.name for channel in part.channels])
-
-    def _set_hidden(self, parameter: Parameter, *, hidden: bool) -> None:
-        if hidden:
-            self.hide_parameter_by_name(parameter.name)
-        else:
-            self.show_parameter_by_name(parameter.name)
 
     # ------------------------------------------------------------------
     # Buttons and failure
@@ -1024,12 +955,13 @@ def _color_params_key(color_params: ColorParamsProtocol | None) -> tuple | None:
     )
 
 
-def _running_loop() -> asyncio.AbstractEventLoop | None:
-    """The running event loop, or None when called from sync code with no loop."""
-    try:
-        return asyncio.get_running_loop()
-    except RuntimeError:
-        return None
+def _snapshot_path(raw_path: Any) -> Any:
+    """Capture connected sequences for a worker before the graph can change them."""
+    if isinstance(raw_path, Sequence):
+        return raw_path.model_copy(deep=True)
+    if isinstance(raw_path, dict):
+        return deepcopy(raw_path)
+    return raw_path
 
 
 def _file_stamp(path: str) -> tuple[int, int] | None:
@@ -1101,9 +1033,3 @@ def _part_for(exr_data: EXRData, choice: str) -> EXRPart:
 def _part_label(part: EXRPart, part_index: int) -> str:
     name = part.header.name or part.name
     return f"'{name}'" if name else f"part {part_index}"
-
-
-def _set_choices(parameter: Parameter, choices: list[str]) -> None:
-    for trait in parameter.find_elements_by_type(Options):
-        trait.choices = list(choices)
-        return

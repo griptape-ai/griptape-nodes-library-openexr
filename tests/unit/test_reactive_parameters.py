@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from typing import Any
+
 import pytest
-from griptape_nodes.exe_types.core_types import ParameterGroup
+from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup
 from griptape_nodes.traits.options import Options
 
 from griptape_nodes_openexr.reactive_parameters import (
@@ -216,3 +220,123 @@ def test_update_requires_a_dropdown_in_the_bound_group(target: str) -> None:
 
     assert other.outside.ui_options["simple_dropdown"] == ["original"]
     assert node.get_parameter_value("toggle") is False
+
+
+def test_background_binding_runs_inline_for_live_sets_without_a_loop() -> None:
+    node = ReactiveNode("example")
+    parameter = Parameter(name="path")
+    node.add_parameter(parameter)
+    applied: list[tuple[object, int]] = []
+    bind_thread = threading.get_ident()
+
+    def apply(value: object) -> None:
+        applied.append((value, threading.get_ident()))
+
+    node.bind_background(parameter, work=lambda value: value, apply=apply, key=str)
+    node.set_parameter_value("path", "saved", initial_setup=True)
+    assert applied == []
+
+    node.set_parameter_value("path", "edited")
+
+    assert applied == [("edited", bind_thread)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True], ids=["cancel-waiter", "supersede-job"])
+async def test_background_waiters_keep_the_latest_job_tracked(replace: bool) -> None:
+    loop = asyncio.get_running_loop()
+    node = ReactiveNode("example")
+    parameter = Parameter(name="path")
+    node.add_parameter(parameter)
+    started = {name: asyncio.Event() for name in ("old", "new")}
+    release = {name: threading.Event() for name in started}
+    applied: list[tuple[str, int]] = []
+
+    def work(value: str) -> str:
+        loop.call_soon_threadsafe(started[value].set)
+        if not release[value].wait(timeout=5):
+            raise RuntimeError(f"Test did not release {value}")
+        return value
+
+    def apply(value: str) -> None:
+        applied.append((value, threading.get_ident()))
+
+    binding = node.bind_background(parameter, work=work, apply=apply, key=str)
+    node.set_parameter_value("path", "old")
+    waiting = asyncio.Event()
+
+    async def wait_for_job() -> None:
+        waiting.set()
+        await binding.wait()
+
+    waiter = asyncio.create_task(wait_for_job())
+    try:
+        await asyncio.wait_for(started["old"].wait(), timeout=5)
+        await waiting.wait()
+        if replace:
+            node.set_parameter_value("path", "new")
+            await asyncio.wait_for(started["new"].wait(), timeout=5)
+            release["old"].set()
+        else:
+            waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        latest_waiting = asyncio.Event()
+
+        async def wait_for_latest() -> None:
+            latest_waiting.set()
+            await binding.wait()
+
+        latest_waiter = asyncio.create_task(wait_for_latest())
+        await latest_waiting.wait()
+        assert not latest_waiter.done()
+        assert applied == []
+        latest_name = "new" if replace else "old"
+        release[latest_name].set()
+        await asyncio.wait_for(latest_waiter, timeout=5)
+        assert applied == [(latest_name, threading.get_ident())]
+    finally:
+        for gate in release.values():
+            gate.set()
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if not waiter.cancelled():
+                raise
+        await binding.wait()
+
+
+@pytest.mark.asyncio
+async def test_background_rechecks_a_mutable_parameter_key_after_dispatch() -> None:
+    loop = asyncio.get_running_loop()
+    node = ReactiveNode("example")
+    parameter = Parameter(name="source")
+    node.add_parameter(parameter)
+    started = asyncio.Event()
+    release = threading.Event()
+    seen: list[str] = []
+    applied: list[str] = []
+
+    def work(value: dict[str, Any]) -> str:
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(timeout=5):
+            raise RuntimeError("Test did not release the worker")
+        name = str(value["name"])
+        seen.append(name)
+        return name
+
+    binding = node.bind_background(
+        parameter, work=work, apply=applied.append, key=lambda value: value["name"], snapshot=dict
+    )
+    source = {"name": "before"}
+    node.set_parameter_value("source", source)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        source["name"] = "after"
+    finally:
+        release.set()
+        await binding.wait()
+
+    assert seen == ["before"]
+    assert applied == []

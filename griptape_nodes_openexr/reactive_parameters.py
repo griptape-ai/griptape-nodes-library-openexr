@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Self, cast, overload
@@ -9,8 +11,20 @@ from typing import Any, Self, cast, overload
 from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterMode
 from griptape_nodes.exe_types.node_types import SuccessFailureNode
 from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
+from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.traits.options import Options
+from griptape_nodes.utils.async_utils import to_thread
+
+logger = logging.getLogger("griptape_nodes")
+
+
+def _set_visibility(parameter: Parameter, *, visible: bool, options_changed: bool = False) -> None:
+    hidden = not visible
+    if parameter.ui_options.get("hide") is not hidden:
+        parameter.update_ui_options({"hide": hidden})
+    elif options_changed:
+        parameter.report_ui_options_change()
 
 
 @dataclass(frozen=True)
@@ -64,6 +78,33 @@ class ChoiceUpdate:
     choices: tuple[str, ...]
     fallback: str
     visible: bool
+
+
+@dataclass(frozen=True)
+class IntegerSliderUpdate:
+    """Apply integer slider bounds and visibility while keeping its selected value."""
+
+    minimum: int
+    maximum: int
+    visible: bool
+    soft_limits: bool
+
+    def apply(self, parameter: ParameterInt) -> None:
+        if not parameter.slider:
+            msg = f"'{parameter.name}' is not a slider."
+            raise ValueError(msg)
+        before = (parameter.min_val, parameter.max_val, parameter.soft_limits)
+        if parameter.min_val != self.minimum:
+            parameter.min_val = self.minimum
+        if parameter.max_val != self.maximum:
+            parameter.max_val = self.maximum
+        if parameter.soft_limits is not self.soft_limits:
+            parameter.soft_limits = self.soft_limits
+        _set_visibility(
+            parameter,
+            visible=self.visible,
+            options_changed=before != (self.minimum, self.maximum, self.soft_limits),
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -142,12 +183,13 @@ class ReactiveParameters:
         def apply_handler(value: str) -> None:
             update = handler(node, value)
             if update is not None:
-                self._apply_choice_update(update)
+                self.apply_choice_update(update)
 
         self._handlers[field_name] = apply_handler
         return apply_handler
 
-    def _apply_choice_update(self, update: ChoiceUpdate) -> None:
+    def apply_choice_update(self, update: ChoiceUpdate) -> bool:
+        """Apply choices and visibility; return whether a fallback value was written."""
         parameter = self._parameters.get(update.target)
         options = next(iter(parameter.find_elements_by_type(Options)), None) if parameter is not None else None
         if parameter is None or options is None:
@@ -159,16 +201,12 @@ class ReactiveParameters:
         if choices_changed:
             options.choices = choices
 
+        _set_visibility(parameter, visible=update.visible, options_changed=choices_changed)
         current = self._node.get_parameter_value(parameter.name)
-        if current not in choices and current != update.fallback:
-            self._node.set_parameter_value(parameter.name, update.fallback, emit_change=False)
-
-        hidden = not update.visible
-        if parameter.ui_options.get("hide") is not hidden:
-            parameter.update_ui_options({"hide": hidden})
-        elif choices_changed:
-            # The Options trait setter does not queue its own UI update.
-            parameter.report_ui_options_change()
+        if current in choices or current == update.fallback:
+            return False
+        self._node.set_parameter_value(parameter.name, update.fallback, emit_change=False)
+        return True
 
     @classmethod
     def bind(cls, node: ReactiveNode, *, group: ParameterGroup | None = None) -> Self:
@@ -212,6 +250,96 @@ class ReactiveParameters:
         return bound
 
 
+class BackgroundBinding[Input, Output]:
+    """Run the latest edit's work and apply its result if the input is still current."""
+
+    def __init__(
+        self,
+        current_value: Callable[[], Input],
+        *,
+        work: Callable[[Input], Output],
+        apply: Callable[[Output], Callable[[], None] | None],
+        key: Callable[[Input], object],
+        snapshot: Callable[[Input], Input] | None,
+        on_error: Callable[[Input, Exception], None] | None,
+    ) -> None:
+        self._current_value = current_value
+        self._work = work
+        self._apply = apply
+        self._key = key
+        self._snapshot = snapshot
+        self._on_error = on_error
+        self._generation = 0
+        self._pending: asyncio.Task[None] | None = None
+
+    def start(self, value: Input) -> None:
+        """Supersede the previous request and capture this edit's input."""
+        self._generation += 1
+        previous = self._pending
+        self._pending = None
+        if previous is not None and not previous.done():
+            previous.cancel()
+
+        captured = self._snapshot(value) if self._snapshot is not None else value
+        key = self._key(captured)
+        generation = self._generation
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._run_inline(captured, key, generation)
+            return
+        self._pending = loop.create_task(self._run(captured, key, generation))
+        self._pending.add_done_callback(self._finished)
+
+    async def wait(self) -> None:
+        """Await the current job without cancelling it when the caller stops waiting."""
+        if self._pending is not None:
+            await asyncio.shield(self._pending)
+
+    def _is_current(self, key: object, generation: int) -> bool:
+        return generation == self._generation and key == self._key(self._current_value())
+
+    def _apply_if_current(self, result: Output, key: object, generation: int) -> Callable[[], None] | None:
+        if not self._is_current(key, generation):
+            return None
+        return self._apply(result)
+
+    def _report_work_error(self, value: Input, error: Exception, key: object, generation: int) -> bool:
+        if self._on_error is None:
+            return False
+        if self._is_current(key, generation):
+            self._on_error(value, error)
+        return True
+
+    def _run_inline(self, value: Input, key: object, generation: int) -> None:
+        try:
+            result = self._work(value)
+        except (ValueError, RuntimeError) as error:
+            if not self._report_work_error(value, error, key, generation):
+                raise
+            return
+        if (follow_up := self._apply_if_current(result, key, generation)) is not None:
+            follow_up()
+
+    async def _run(self, value: Input, key: object, generation: int) -> None:
+        try:
+            result = await to_thread(self._work, value)
+        except asyncio.CancelledError:
+            raise
+        except (ValueError, RuntimeError) as error:
+            if not self._report_work_error(value, error, key, generation):
+                raise
+            return
+        if (follow_up := self._apply_if_current(result, key, generation)) is not None:
+            await to_thread(follow_up)
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        if self._pending is task:
+            self._pending = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Reactive background update failed", exc_info=error)
+
+
 class ReactiveNode(SuccessFailureNode):
     """Route live edits to reactive groups bound during construction."""
 
@@ -223,6 +351,31 @@ class ReactiveNode(SuccessFailureNode):
         super().after_value_set(parameter, value)
         if update := self._reactive_updates.get(parameter.name):
             update(value)
+
+    def bind_background[Input, Output](
+        self,
+        parameter: Parameter,
+        *,
+        work: Callable[[Input], Output],
+        apply: Callable[[Output], Callable[[], None] | None],
+        key: Callable[[Input], object],
+        snapshot: Callable[[Input], Input] | None = None,
+        on_error: Callable[[Input, Exception], None] | None = None,
+    ) -> BackgroundBinding[Input, Output]:
+        """Bind an existing parameter to blocking work, loop-side apply and optional blocking follow-up."""
+        if self.get_parameter_by_name(parameter.name) is not parameter or parameter.name in self._reactive_updates:
+            msg = f"'{parameter.name}' must be registered and have no existing reactive binding."
+            raise ValueError(msg)
+        binding = BackgroundBinding(
+            lambda: self.get_parameter_value(parameter.name),
+            work=work,
+            apply=apply,
+            key=key,
+            snapshot=snapshot,
+            on_error=on_error,
+        )
+        self._reactive_updates[parameter.name] = binding.start
+        return binding
 
     def _bind_reactive_source(
         self,
@@ -241,9 +394,8 @@ class ReactiveNode(SuccessFailureNode):
         def apply_visibility(value: Any) -> Any:
             for name, condition in rules:
                 target = self.get_parameter_by_name(name)
-                hidden = not condition.matches(value)
-                if target is not None and target.ui_options.get("hide") is not hidden:
-                    target.update_ui_options({"hide": hidden})
+                if target is not None:
+                    _set_visibility(target, visible=condition.matches(value))
             return value
 
         def apply_live_edit(value: Any) -> None:

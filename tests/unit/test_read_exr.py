@@ -283,6 +283,14 @@ def _result_details(node) -> str:
     return node.parameter_output_values.get("result_details", "") or ""
 
 
+async def _await_scan_or_supersession(waiter: asyncio.Task[None]) -> None:
+    try:
+        await waiter
+    except asyncio.CancelledError:
+        if not waiter.cancelled():
+            raise
+
+
 def _frames(tmp_path: Path, numbers: range) -> list[Path]:
     paths = []
     for number in numbers:
@@ -621,6 +629,22 @@ class TestPartLayerCoupling:
         assert node.get_parameter_value("part_name") == "1: aovs"
         assert _layer_options(node) == ["motion", "depth"]
         assert node.get_parameter_value("layer") == "motion"
+
+    def test_new_header_queues_part_choices_when_selection_and_visibility_stay_the_same(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        node = self._node_on_two_part(harness, tmp_path)
+        part = _param(node, "part_name")
+        part.get_changes().clear()
+        other_path = tmp_path / "other.exr"
+        other_path.touch()
+        harness.exr_data = _make_exr_data(_make_part("beauty"), _make_part("depth", ("Z",)))
+
+        node.set_parameter_value("path", str(other_path))
+
+        assert node.get_parameter_value("part_name") == "0: beauty"
+        assert part.ui_options["hide"] is False
+        assert part.get_changes()["ui_options"]["simple_dropdown"] == ["0: beauty", "1: depth"]
 
     @pytest.mark.parametrize("part_name", ["0: beauty", "1: missing"], ids=["retained", "fallback"])
     def test_adopting_a_scan_derives_layers_once(self, harness: _Harness, tmp_path: Path, part_name: str) -> None:
@@ -979,6 +1003,53 @@ class TestConcurrentPathChanges:
     """Regression: a slow scan finishing late must not clobber a newer path."""
 
     @pytest.mark.asyncio
+    async def test_an_earlier_scan_of_the_same_path_cannot_replace_the_latest_scan(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        first_path = _single_file(tmp_path)
+        other_path = tmp_path / "other.exr"
+        other_path.touch()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        old_header = _make_exr_data(_make_part("old"))
+        harness.exr_data = _make_exr_data(_make_part("latest"))
+        node = _make_node()
+        scan_count = 0
+
+        def scan_header(path: str, *, header_only: bool = True) -> EXRData:
+            nonlocal scan_count
+            scan_count += 1
+            if scan_count == 1:
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(timeout=5):
+                    raise RuntimeError("Test did not release the first scan")
+                return old_header
+            return harness.scan_exr_header(path, header_only=header_only)
+
+        waiting = asyncio.Event()
+
+        async def wait_for_first_scan() -> None:
+            waiting.set()
+            await node.wait_for_pending_scan()
+
+        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=scan_header):
+            node.set_parameter_value("path", str(first_path))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            old_waiter = asyncio.create_task(wait_for_first_scan())
+            try:
+                await waiting.wait()
+                node.set_parameter_value("path", str(other_path))
+                node.set_parameter_value("path", str(first_path))
+                await node.wait_for_pending_scan()
+            finally:
+                release.set()
+                await _await_scan_or_supersession(old_waiter)
+
+        assert node._part_choices() == ["0: latest"]
+        assert len(harness.preview_requests) == 1
+
+    @pytest.mark.asyncio
     async def test_the_last_path_set_wins(self, harness: _Harness, tmp_path: Path) -> None:
         slow = _single_file(tmp_path)
         fast = tmp_path / "second.exr"
@@ -1048,6 +1119,21 @@ class TestFailureClearsOutputs:
 
 
 class TestFrameRangeReset:
+    def test_new_sequence_queues_updated_bounds_and_keeps_the_frame(self, harness: _Harness, tmp_path: Path) -> None:
+        first = _frames(tmp_path, range(1001, 1004))
+        second = _frames(tmp_path, range(2001, 2004))
+        node = _make_node()
+        node.set_parameter_value("path", _make_sequence(first, start=1001))
+        node.set_parameter_value("frame", 1100)
+        frame = _param(node, "frame")
+        frame.get_changes().clear()
+
+        node.set_parameter_value("path", _make_sequence(second, start=2001))
+
+        assert node.get_parameter_value("frame") == 1100
+        assert frame.ui_options["hide"] is False
+        assert frame.get_changes()["ui_options"]["slider"] == {"min_val": 2001, "max_val": 2003, "soft_limits": True}
+
     def test_a_single_file_resets_the_slider_range(self, harness: _Harness, tmp_path: Path) -> None:
         paths = _frames(tmp_path, range(1001, 1006))
         harness.sequence = _make_sequence(paths, start=1001)
@@ -1074,6 +1160,62 @@ class TestPreview:
         assert request.artifact_provider_name == "EXR"
         assert request.preview_generation_policy is PreviewGenerationPolicy.ONLY_IF_STALE
         assert request.macro_path.parsed_macro.template == str(path)
+
+    @pytest.mark.asyncio
+    async def test_preview_keeps_the_source_accepted_before_it_was_dispatched(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        first_path = _single_file(tmp_path)
+        second_path = tmp_path / "other.exr"
+        second_path.touch()
+        loop = asyncio.get_running_loop()
+        checking_connection = asyncio.Event()
+        release = threading.Event()
+        node = _make_node()
+        connection_checks = 0
+
+        def check_connection(name: str) -> bool:
+            nonlocal connection_checks
+            assert name == "frame"
+            connection_checks += 1
+            if connection_checks == 1:
+                loop.call_soon_threadsafe(checking_connection.set)
+                if not release.wait(timeout=5):
+                    raise RuntimeError("Test did not release the first preview")
+            return False
+
+        with patch.object(node, "_param_has_incoming_connection", side_effect=check_connection):
+            node.set_parameter_value("path", str(first_path))
+            await asyncio.wait_for(checking_connection.wait(), timeout=5)
+            waiting = asyncio.Event()
+
+            async def wait_for_first_preview() -> None:
+                waiting.set()
+                await node.wait_for_pending_scan()
+
+            first_waiter = asyncio.create_task(wait_for_first_preview())
+            try:
+                await waiting.wait()
+                node.set_parameter_value("path", str(second_path))
+                await node.wait_for_pending_scan()
+            finally:
+                release.set()
+                await _await_scan_or_supersession(first_waiter)
+
+        sources = [request.macro_path.parsed_macro.template for request in harness.preview_requests]
+        assert sources == [str(second_path), str(first_path)]
+
+    def test_reselecting_an_unchanged_path_does_not_request_another_preview(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        path = str(_single_file(tmp_path))
+        node = _make_node()
+        node.set_parameter_value("path", path)
+
+        node.set_parameter_value("path", path)
+
+        assert harness.scan_calls == [path]
+        assert len(harness.preview_requests) == 1
 
     def test_no_preview_when_frame_is_connection_driven(self, harness: _Harness, tmp_path: Path) -> None:
         harness.connected_params = {"frame"}
