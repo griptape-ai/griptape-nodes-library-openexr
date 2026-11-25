@@ -16,7 +16,6 @@ from griptape_nodes.exe_types.param_components.project_file_parameter import Pro
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
 from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
-from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.retained_mode.events.artifact_events import (
     GetPreviewForArtifactRequest,
     PreviewGenerationPolicy,
@@ -51,7 +50,7 @@ from griptape_nodes_openexr.exr.exr_io import scan_exr_header
 from griptape_nodes_openexr.exr.rendering import render_part_png
 from griptape_nodes_openexr.exr.sequence_helpers import resolve_sequence_path, sequence_path_parameter
 from griptape_nodes_openexr.exr.viewer_launcher import handle_viewer_button_click
-from griptape_nodes_openexr.reactive_parameters import ReactiveNode
+from griptape_nodes_openexr.reactive_parameters import Choice, ChoiceUpdate, ReactiveNode, ReactiveParameters
 
 if TYPE_CHECKING:
     from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
@@ -182,30 +181,7 @@ class ReadEXR(ReactiveNode):
         self._path_param = sequence_path_parameter("path")
         self.add_parameter(self._path_param)
 
-        self._part_name_param = ParameterString(
-            name="part_name",
-            default_value="",
-            tooltip="Which part of the file to read. Hidden for single-part files.",
-            allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
-            ui_options={"hide": True},
-        )
-        # allow_custom disables the Options converter and validator. Without it, a value
-        # restored on workflow load (hooks suppressed, so no scan has run and choices are
-        # still empty) hits `self.choices[0]` on an empty list: the saved part is dropped
-        # and the node silently reads part 0 instead. _apply_scan_to_ui corrects a value
-        # the file does not have, once the scan can say what the real choices are.
-        self._part_name_param.add_trait(Options(choices=[], allow_custom=True))
-        self.add_parameter(self._part_name_param)
-
-        self._layer_param = ParameterString(
-            name="layer",
-            default_value="",
-            tooltip="Which layer of the selected part to render. Hidden when the part has one layer.",
-            allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
-            ui_options={"hide": True},
-        )
-        self._layer_param.add_trait(Options(choices=[], allow_custom=True))
-        self.add_parameter(self._layer_param)
+        self._selectors = PartSelectors.bind(self)
 
         self._frame_param = ParameterInt(
             name="frame",
@@ -375,13 +351,6 @@ class ReadEXR(ReactiveNode):
     def after_value_set(self, parameter: Parameter, value: Any) -> None:
         super().after_value_set(parameter, value)
 
-        if parameter.name == self._part_name_param.name:
-            # Layers belong to a part, so the dropdown has to follow the part selection.
-            # No rescan: the cached header already describes every part in the file.
-            if self._scan is not None:
-                self._apply_layer_choices(self._scan.exr_data, str(value or ""))
-            return
-
         if parameter.name == self._path_param.name:
             # A live-preview optimisation only. after_value_set is skipped on workflow
             # load and unreliable under parallel execution, so aprocess scans on a miss
@@ -529,13 +498,15 @@ class ReadEXR(ReactiveNode):
     def _apply_scan_to_ui(self, sequence: Sequence, exr_data: EXRData) -> None:
         """Populate the dropdowns and the frame slider range from a fresh scan."""
         part_choices = _part_choices_for(exr_data)
-        _set_choices(self._part_name_param, part_choices)
-        current_part = self.get_parameter_value(self._part_name_param.name)
+        part_parameter = self._selectors.part_name
+        _set_choices(part_parameter, part_choices)
+        current_part = self.get_parameter_value(part_parameter.name)
+        self._set_hidden(part_parameter, hidden=len(part_choices) <= 1)
         if current_part not in part_choices:
-            self.set_parameter_value(self._part_name_param.name, part_choices[0], emit_change=False)
-        self._set_hidden(self._part_name_param, hidden=len(part_choices) <= 1)
-
-        self._apply_layer_choices(exr_data, str(self.get_parameter_value(self._part_name_param.name) or ""))
+            self.set_parameter_value(part_parameter.name, part_choices[0], emit_change=False)
+        else:
+            # A new header can change the layers while keeping the selected part name.
+            self._selectors.refresh(part_parameter.name)
 
         is_sequence = len(sequence.entries) > 1
         self._set_hidden(self._frame_param, hidden=not is_sequence)
@@ -557,16 +528,20 @@ class ReadEXR(ReactiveNode):
         # the run.
         self._frame_param.soft_limits = True
 
-    def _apply_layer_choices(self, exr_data: EXRData, part_choice: str) -> None:
-        """Repopulate the layer dropdown for the currently selected part."""
-        channel_names = [channel.name for channel in _part_for(exr_data, part_choice).channels]
-        layer_choices = list_layers(channel_names)
-        _set_choices(self._layer_param, layer_choices)
-        current_layer = self.get_parameter_value(self._layer_param.name)
-        if current_layer not in layer_choices:
-            fallback = default_layer(channel_names) or (layer_choices[0] if layer_choices else "")
-            self.set_parameter_value(self._layer_param.name, fallback, emit_change=False)
-        self._set_hidden(self._layer_param, hidden=len(layer_choices) <= 1)
+    def _layers_for_part(self, part_name: str) -> ChoiceUpdate | None:
+        """Derive the layer control from the cached header for the selected part."""
+        if self._scan is None:
+            return None
+
+        part = _part_for(self._scan.exr_data, part_name)
+        channel_names = [channel.name for channel in part.channels]
+        choices = list_layers(channel_names)
+        return ChoiceUpdate(
+            target="layer",
+            choices=tuple(choices),
+            fallback=default_layer(channel_names) or (choices[0] if choices else ""),
+            visible=len(choices) > 1,
+        )
 
     def _request_canvas_preview(self) -> None:
         """Ask the engine for a cheap provider preview of the scanned file.
@@ -609,7 +584,7 @@ class ReadEXR(ReactiveNode):
     def _layer_choices(self) -> list[str]:
         if self._scan is None:
             return []
-        part = _part_for(self._scan.exr_data, self.get_parameter_value(self._part_name_param.name))
+        part = _part_for(self._scan.exr_data, self.get_parameter_value(self._selectors.part_name.name))
         return list_layers([channel.name for channel in part.channels])
 
     def _set_hidden(self, parameter: Parameter, *, hidden: bool) -> None:
@@ -772,7 +747,7 @@ class ReadEXR(ReactiveNode):
             self._on_fail(frame_note)
             return None
 
-        part_name = str(self.get_parameter_value(self._part_name_param.name) or "")
+        part_name = str(self.get_parameter_value(self._selectors.part_name.name) or "")
         part_index = _part_index_for(exr_data, part_name)
         if part_index is None:
             self._on_fail(f"Part '{part_name}' is not in this file")
@@ -786,7 +761,7 @@ class ReadEXR(ReactiveNode):
             part_index=part_index,
             part=exr_data.parts[part_index],
             exr_data=exr_data,
-            layer=str(self.get_parameter_value(self._layer_param.name) or ""),
+            layer=str(self.get_parameter_value(self._selectors.layer.name) or ""),
             window_mode=window_mode,
             exposure_ev=float(self.get_parameter_value(self._exposure_param.name) or 0.0),
             color_mode=color_mode,
@@ -1009,6 +984,27 @@ class ReadEXR(ReactiveNode):
             f"missing-item policy to tolerate gaps."
         )
         return None, reason
+
+
+class PartSelectors(ReactiveParameters):
+    """Part and layer controls populated from the source header."""
+
+    # Accept saved selections before the header arrives and supplies the choices.
+    part_name = Choice(
+        choices=(),
+        default="",
+        tooltip="Which part of the file to read. Hidden for single-part files.",
+        allow_custom=True,
+        initially_hidden=True,
+        on_value_changed=ReadEXR._layers_for_part,
+    )
+    layer = Choice(
+        choices=(),
+        default="",
+        tooltip="Which layer of the selected part to render. Hidden when the part has one layer.",
+        allow_custom=True,
+        initially_hidden=True,
+    )
 
 
 # ---------------------------------------------------------------------------

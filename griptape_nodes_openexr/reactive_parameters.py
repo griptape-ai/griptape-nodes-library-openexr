@@ -56,20 +56,33 @@ class _Field[P: Parameter]:
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class ChoiceUpdate:
+    """Replace a bound dropdown's choices and repair an unavailable selection."""
+
+    target: str
+    choices: tuple[str, ...]
+    fallback: str
+    visible: bool
+
+
 @dataclass(frozen=True, kw_only=True)
-class Choice(_Field[ParameterString]):
+class Choice[N: ReactiveNode](_Field[ParameterString]):
     """Declare a string dropdown with engine-managed options."""
 
     choices: tuple[str, ...]
     default: str
     allow_custom: bool = False
     converter: Callable[[str], str] | None = None
+    initially_hidden: bool = False
+    on_value_changed: Callable[[N, str], ChoiceUpdate | None] | None = None
 
     def build(self, name: str) -> ParameterString:
         parameter = ParameterString(
             name=name,
             default_value=self.default,
             tooltip=self.tooltip,
+            hide=True if self.initially_hidden else None,
             allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
             converters=[self.converter] if self.converter is not None else None,
         )
@@ -111,8 +124,51 @@ class ArtifactInput(_Field[Parameter]):
 class ReactiveParameters:
     """A declaration on the class and a handle to live parameters once bound."""
 
-    def __init__(self, parameters: dict[str, Parameter]) -> None:
+    def __init__(self, node: ReactiveNode, parameters: dict[str, Parameter]) -> None:
+        self._node = node
         self._parameters = parameters
+        self._handlers: dict[str, Callable[[Any], None]] = {}
+
+    def refresh(self, field_name: str) -> None:
+        """Re-run a field's handler with its current value after external state changes."""
+        if field_name not in self._handlers:
+            msg = f"{type(self).__name__}.{field_name} has no value-change handler."
+            raise ValueError(msg)
+        self._handlers[field_name](self._node.get_parameter_value(field_name))
+
+    def _bind_handler[N: ReactiveNode](
+        self, field_name: str, node: N, handler: Callable[[N, str], ChoiceUpdate | None]
+    ) -> Callable[[str], None]:
+        def apply_handler(value: str) -> None:
+            update = handler(node, value)
+            if update is not None:
+                self._apply_choice_update(update)
+
+        self._handlers[field_name] = apply_handler
+        return apply_handler
+
+    def _apply_choice_update(self, update: ChoiceUpdate) -> None:
+        parameter = self._parameters.get(update.target)
+        options = next(iter(parameter.find_elements_by_type(Options)), None) if parameter is not None else None
+        if parameter is None or options is None:
+            msg = f"{type(self).__name__}.{update.target} is not a bound dropdown."
+            raise ValueError(msg)
+
+        choices = list(update.choices)
+        choices_changed = options.choices != choices
+        if choices_changed:
+            options.choices = choices
+
+        current = self._node.get_parameter_value(parameter.name)
+        if current not in choices and current != update.fallback:
+            self._node.set_parameter_value(parameter.name, update.fallback, emit_change=False)
+
+        hidden = not update.visible
+        if parameter.ui_options.get("hide") is not hidden:
+            parameter.update_ui_options({"hide": hidden})
+        elif choices_changed:
+            # The Options trait setter does not queue its own UI update.
+            parameter.report_ui_options_change()
 
     @classmethod
     def bind(cls, node: ReactiveNode, *, group: ParameterGroup | None = None) -> Self:
@@ -145,11 +201,15 @@ class ReactiveParameters:
             if group is not None:
                 parameter.parent_element_name = group.element_id
             node.add_parameter(parameter)
+        bound = cls(node, parameters)
         for name, declaration in fields.items():
             rules = dependents.get(name, [])
-            if rules or declaration.persist is not False:
-                node._bind_reactive_source(parameters[name], rules, declaration.persist)
-        return cls(parameters)
+            handler = None
+            if isinstance(declaration, Choice) and declaration.on_value_changed is not None:
+                handler = bound._bind_handler(name, node, declaration.on_value_changed)
+            if rules or declaration.persist is not False or handler is not None:
+                node._bind_reactive_source(parameters[name], rules, declaration.persist, handler)
+        return bound
 
 
 class ReactiveNode(SuccessFailureNode):
@@ -164,7 +224,13 @@ class ReactiveNode(SuccessFailureNode):
         if update := self._reactive_updates.get(parameter.name):
             update(value)
 
-    def _bind_reactive_source(self, parameter: Parameter, rules: list[tuple[str, When]], persist: bool | str) -> None:
+    def _bind_reactive_source(
+        self,
+        parameter: Parameter,
+        rules: list[tuple[str, When]],
+        persist: bool | str,
+        handler: Callable[[Any], None] | None,
+    ) -> None:
         if persist is True:
             key = f"_parameter_updates.{parameter.name}"
         elif persist is False:
@@ -184,6 +250,8 @@ class ReactiveNode(SuccessFailureNode):
             if key is not None:
                 self.metadata[key] = value
             apply_visibility(value)
+            if handler is not None:
+                handler(value)
 
         self._reactive_updates[parameter.name] = apply_live_edit
         if rules:

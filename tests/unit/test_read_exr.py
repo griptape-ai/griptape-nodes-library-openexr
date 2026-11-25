@@ -31,7 +31,7 @@ from griptape_nodes.retained_mode.events.os_events import (
 )
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 
-from griptape_nodes_openexr.exr.channel_selection import ROOT_LAYER
+from griptape_nodes_openexr.exr.channel_selection import ROOT_LAYER, list_layers
 from griptape_nodes_openexr.exr.exr_header_artifact import EXRChannelArtifact, EXRPartArtifact
 from griptape_nodes_openexr.exr.exr_types import (
     EXRChannelInfo,
@@ -272,7 +272,7 @@ def _passthrough_ocio(rgb, color_params, tone_mapping):  # noqa: ANN001, ANN202,
 def _layer_options(node) -> list[str]:
     from griptape_nodes.traits.options import Options
 
-    return [trait.choices for trait in node._layer_param.find_elements_by_type(Options)][0]
+    return [trait.choices for trait in _param(node, "layer").find_elements_by_type(Options)][0]
 
 
 def _was_successful(node) -> bool | None:
@@ -551,10 +551,89 @@ class TestPartLayerCoupling:
         assert harness.load_calls[-1][2] == ["spec.R", "spec.G", "spec.B"]
 
     def test_layer_resets_to_the_new_parts_default(self, harness: _Harness, tmp_path: Path) -> None:
+        harness.exr_data = _make_exr_data(
+            _make_part("beauty", ("R", "G", "B")),
+            _make_part("aovs", ("depth.Z", "diffuse.R", "diffuse.G", "diffuse.B")),
+        )
+        node = _make_node()
+        node.set_parameter_value("path", str(_single_file(tmp_path)))
+
+        node.set_parameter_value("part_name", "1: aovs")
+
+        assert _layer_options(node) == ["depth", "diffuse"]
+        assert node.get_parameter_value("layer") == "diffuse"
+
+    def test_part_change_keeps_a_layer_that_exists_in_both_parts(self, harness: _Harness, tmp_path: Path) -> None:
+        harness.exr_data = _make_exr_data(
+            _make_part("first", ("R", "G", "B", "shared.Z")),
+            _make_part("second", ("diffuse.R", "diffuse.G", "diffuse.B", "shared.Z")),
+        )
+        node = _make_node()
+        node.set_parameter_value("path", str(_single_file(tmp_path)))
+        node.set_parameter_value("layer", "shared")
+
+        node.set_parameter_value("part_name", "1: second")
+
+        assert _layer_options(node) == ["diffuse", "shared"]
+        assert node.get_parameter_value("layer") == "shared"
+
+    def test_part_change_queues_new_choices_when_value_and_visibility_stay_the_same(
+        self, harness: _Harness, tmp_path: Path
+    ) -> None:
+        harness.exr_data = _make_exr_data(
+            _make_part("first", ("diffuse.R", "shared.Z")),
+            _make_part("second", ("spec.R", "shared.Z")),
+        )
+        node = _make_node()
+        node.set_parameter_value("path", str(_single_file(tmp_path)))
+        node.set_parameter_value("layer", "shared")
+        layer = _param(node, "layer")
+        layer.get_changes().clear()
+
+        node.set_parameter_value("part_name", "1: second")
+
+        assert layer.get_changes()["ui_options"]["simple_dropdown"] == ["spec", "shared"]
+        assert node.get_parameter_value("layer") == "shared"
+        assert layer.ui_options["hide"] is False
+
+    def test_part_change_hides_layer_dropdown_when_one_layer_remains(self, harness: _Harness, tmp_path: Path) -> None:
         node = self._node_on_two_part(harness, tmp_path)
         node.set_parameter_value("part_name", "1: aovs")
-        # (root) does not exist on part 1, so it must fall back rather than persist.
-        assert node.get_parameter_value("layer") in ("diffuse", "spec")
+
+        node.set_parameter_value("part_name", "0: beauty")
+
+        assert _layer_options(node) == [ROOT_LAYER]
+        assert _param(node, "layer").ui_options.get("hide") is True
+
+    def test_new_header_refreshes_layers_when_part_name_stays_the_same(self, harness: _Harness, tmp_path: Path) -> None:
+        node = self._node_on_two_part(harness, tmp_path)
+        node.set_parameter_value("part_name", "1: aovs")
+        assert _layer_options(node) == ["diffuse", "spec"]
+
+        other_path = tmp_path / "other.exr"
+        other_path.touch()
+        harness.exr_data = _make_exr_data(
+            _make_part("beauty", ("R", "G", "B")),
+            _make_part("aovs", ("motion.X", "depth.Z")),
+        )
+        node.set_parameter_value("path", str(other_path))
+
+        assert node.get_parameter_value("part_name") == "1: aovs"
+        assert _layer_options(node) == ["motion", "depth"]
+        assert node.get_parameter_value("layer") == "motion"
+
+    @pytest.mark.parametrize("part_name", ["0: beauty", "1: missing"], ids=["retained", "fallback"])
+    def test_adopting_a_scan_derives_layers_once(self, harness: _Harness, tmp_path: Path, part_name: str) -> None:
+        harness.exr_data = self._two_part()
+        node = _make_node()
+        node.set_parameter_value("part_name", part_name, initial_setup=True)
+        path = _single_file(tmp_path)
+
+        with patch(f"{_NODE_MODULE}.list_layers", wraps=list_layers) as derive_layers:
+            node.set_parameter_value("path", str(path))
+
+        derive_layers.assert_called_once_with(["R", "G", "B"])
+        assert node.get_parameter_value("part_name") == "0: beauty"
 
     def test_changing_part_does_not_rescan(self, harness: _Harness, tmp_path: Path) -> None:
         node = self._node_on_two_part(harness, tmp_path)

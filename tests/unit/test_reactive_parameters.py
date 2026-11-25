@@ -9,6 +9,7 @@ from griptape_nodes.traits.options import Options
 from griptape_nodes_openexr.reactive_parameters import (
     ArtifactInput,
     Choice,
+    ChoiceUpdate,
     ReactiveNode,
     ReactiveParameters,
     Toggle,
@@ -130,3 +131,88 @@ def test_restored_choice_uses_converted_value_without_writing_metadata() -> None
     assert node.get_parameter_value("mode") == "basic"
     assert controls.source.ui_options["hide"] is True
     assert node.metadata["_parameter_updates.mode"] == "advanced"
+
+
+class _DropdownNode(ReactiveNode):
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.calls: list[str] = []
+        self.update: ChoiceUpdate | None = None
+
+
+def _dependent_choices(node: _DropdownNode, value: str) -> ChoiceUpdate | None:
+    node.calls.append(value)
+    return node.update
+
+
+class DependentControls(ReactiveParameters):
+    source = Choice(choices=("first", "second"), default="first", on_value_changed=_dependent_choices)
+    target = Choice(choices=(), default="", allow_custom=True, initially_hidden=True)
+    toggle = Toggle(default=False)
+
+
+def test_handler_runs_after_live_set_and_on_explicit_refresh() -> None:
+    node = _DropdownNode("example")
+    controls = DependentControls.bind(node)
+    node.update = ChoiceUpdate(target="target", choices=("one", "two"), fallback="two", visible=True)
+
+    assert node.calls == []
+    node.set_parameter_value("source", "second", initial_setup=True)
+    assert node.calls == []
+
+    controls.refresh("source")
+
+    assert node.calls == ["second"]
+    assert controls.target.ui_options["simple_dropdown"] == ["one", "two"]
+    assert controls.target.ui_options["hide"] is False
+    assert node.get_parameter_value("target") == "two"
+
+    node.set_parameter_value("source", "retired", emit_change=False)
+
+    assert node.calls == ["second", "first"]
+
+
+def test_none_from_handler_leaves_dropdown_unchanged() -> None:
+    node = _DropdownNode("example")
+    controls = DependentControls.bind(node)
+    node.set_parameter_value("target", "saved", initial_setup=True)
+
+    node.set_parameter_value("source", "second")
+
+    assert node.calls == ["second"]
+    assert node.get_parameter_value("target") == "saved"
+    assert controls.target.ui_options["simple_dropdown"] == []
+    assert controls.target.ui_options["hide"] is True
+
+
+def test_choices_are_tracked_when_value_and_visibility_are_unchanged() -> None:
+    node = _DropdownNode("example")
+    controls = DependentControls.bind(node)
+    node.update = ChoiceUpdate(target="target", choices=("keep", "old"), fallback="old", visible=True)
+    node.set_parameter_value("target", "keep", initial_setup=True)
+    controls.refresh("source")
+    node.emit_parameter_changes()
+
+    node.update = ChoiceUpdate(target="target", choices=("keep", "new"), fallback="new", visible=True)
+    node.set_parameter_value("source", "second")
+
+    assert node.get_parameter_value("target") == "keep"
+    assert controls.target.ui_options["hide"] is False
+    assert controls.target.get_changes()["ui_options"]["simple_dropdown"] == ["keep", "new"]
+
+
+@pytest.mark.parametrize("target", ["missing", "toggle", "outside"])
+def test_update_requires_a_dropdown_in_the_bound_group(target: str) -> None:
+    class OtherControls(ReactiveParameters):
+        outside = Choice(choices=("original",), default="original")
+
+    node = _DropdownNode("example")
+    other = OtherControls.bind(node)
+    controls = DependentControls.bind(node)
+    node.update = ChoiceUpdate(target=target, choices=("new",), fallback="new", visible=True)
+
+    with pytest.raises(ValueError, match=target):
+        controls.refresh("source")
+
+    assert other.outside.ui_options["simple_dropdown"] == ["original"]
+    assert node.get_parameter_value("toggle") is False
