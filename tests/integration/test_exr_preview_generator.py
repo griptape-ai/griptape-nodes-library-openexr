@@ -284,9 +284,9 @@ class TestEventLoopNotBlocked:
         gen = _make_generator(exr_path, tmp_path, engine=_make_engine())
         original = gen._render_preview_bytes  # noqa: SLF001
 
-        def record() -> bytes:
+        def record(*args) -> bytes:
             render_threads.append(threading.get_ident())
-            return original()
+            return original(*args)
 
         gen._render_preview_bytes = record  # type: ignore[method-assign]  # noqa: SLF001
         await gen.attempt_generate_preview()

@@ -113,13 +113,17 @@ def test_serialized_metadata_connections_reopen_without_the_source(tmp_path: Pat
         flows.remove(flow_name)
         source.unlink()
 
-        with patch("griptape_nodes_openexr.nodes.read_exr.scan_exr_header") as scan:
+        with (
+            patch("griptape_nodes_openexr.nodes.read_exr.read_header") as scan,
+            patch("griptape_nodes_openexr.nodes.read_exr.read_header_async") as scan_async,
+        ):
             reopened = GriptapeNodes.handle_request(
                 DeserializeFlowFromCommandsRequest(serialized_flow_commands=serialized.serialized_flow_commands)
             )
             assert isinstance(reopened, DeserializeFlowFromCommandsResultSuccess), reopened.result_details
             flows.add(reopened.flow_name)
             scan.assert_not_called()
+            scan_async.assert_not_called()
 
         reader = GriptapeNodes.ObjectManager().get_object_by_name(reopened.node_name_mappings.get("reader", "reader"))
         assert isinstance(reader, ReadEXR)

@@ -222,6 +222,49 @@ def test_update_requires_a_dropdown_in_the_bound_group(target: str) -> None:
     assert node.get_parameter_value("toggle") is False
 
 
+@pytest.mark.asyncio
+async def test_async_work_runs_on_the_loop_and_supersession_cancels_it() -> None:
+    node = ReactiveNode("example")
+    parameter = Parameter(name="path")
+    node.add_parameter(parameter)
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+    applied: list[str] = []
+
+    def run_inline(value: str) -> str:
+        pytest.fail(f"Inline work ran for {value}")
+
+    async def work(value: str) -> str:
+        assert threading.get_ident() == loop_thread
+        if value == "old":
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        await release.wait()
+        return value
+
+    binding = node.bind_background(parameter, work=run_inline, work_async=work, apply=applied.append, key=str)
+    node.set_parameter_value("path", "old")
+    await asyncio.wait_for(started.wait(), timeout=5)
+    waiter = asyncio.create_task(binding.wait())
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not cancelled.is_set()
+
+    node.set_parameter_value("path", "new")
+    release.set()
+    await asyncio.wait_for(binding.wait(), timeout=5)
+    await asyncio.wait_for(cancelled.wait(), timeout=5)
+
+    assert applied == ["new"]
+
+
 def test_background_binding_runs_inline_for_live_sets_without_a_loop() -> None:
     node = ReactiveNode("example")
     parameter = Parameter(name="path")
@@ -232,7 +275,10 @@ def test_background_binding_runs_inline_for_live_sets_without_a_loop() -> None:
     def apply(value: object) -> None:
         applied.append((value, threading.get_ident()))
 
-    node.bind_background(parameter, work=lambda value: value, apply=apply, key=str)
+    async def work_async(value: object) -> object:
+        pytest.fail(f"Async work ran for {value}")
+
+    node.bind_background(parameter, work=lambda value: value, work_async=work_async, apply=apply, key=str)
     node.set_parameter_value("path", "saved", initial_setup=True)
     assert applied == []
 

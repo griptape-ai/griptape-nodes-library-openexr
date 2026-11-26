@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import OpenEXR
-from griptape_nodes.files.file import File
 
 from griptape_nodes_openexr.exr.exr_types import (
     _ATTR_CAP_DATE,
@@ -108,7 +107,13 @@ def scan_exr_header(file_path: str, *, header_only: bool = True) -> EXRData:
         msg = "file_path must not be empty"
         raise ValueError(msg)
 
-    resolved_path = File(str(file_path)).resolve()
+    from griptape_nodes.files.file import File
+
+    return scan_resolved_exr_header(File(str(file_path)).resolve(), header_only=header_only)
+
+
+def scan_resolved_exr_header(resolved_path: str, *, header_only: bool = True) -> EXRData:
+    """Read a resolved path without calling engine services."""
     parts: list[EXRPart] = []
     try:
         # TODO: revisit direct file I/O once artifact manager is pluggable https://github.com/griptape-ai/griptape-nodes-library-openexr/issues/9
@@ -252,6 +257,8 @@ def _decode_parts_channels(
     if not file_path:
         msg = "file_path must not be empty"
         raise ValueError(msg)
+
+    from griptape_nodes.files.file import File
 
     resolved_path = File(str(file_path)).resolve()
     try:

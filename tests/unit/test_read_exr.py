@@ -43,6 +43,8 @@ from griptape_nodes_openexr.exr.exr_types import (
     StorageType,
     WindowCoordinates,
 )
+from griptape_nodes_openexr.exr.header_metadata import header_metadata_values
+from griptape_nodes_openexr.exr.header_protocol import HeaderRead
 from griptape_nodes_openexr.nodes.read_exr import _DEFAULT_FRAME_MAX, _DEFAULT_FRAME_MIN
 
 DATA = Path(__file__).parents[1] / "data"
@@ -234,11 +236,28 @@ class _Harness:
         return component
 
 
+def _read_stub(read, path: str) -> HeaderRead:
+    data = read(path)
+    return HeaderRead(data, tuple(header_metadata_values(part.header) for part in data.parts))
+
+
+def _stub_header_reader(read):
+    async def read_async(path: str) -> HeaderRead:
+        return await asyncio.to_thread(_read_stub, read, path)
+
+    return (
+        patch(f"{_NODE_MODULE}.read_header", side_effect=lambda path: _read_stub(read, path)),
+        patch(f"{_NODE_MODULE}.read_header_async", side_effect=read_async),
+    )
+
+
 @pytest.fixture
 def harness(tmp_path: Path):
     bench = _Harness(tmp_path)
+    sync_header, async_header = _stub_header_reader(bench.scan_exr_header)
     with (
-        patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=bench.scan_exr_header),
+        sync_header,
+        async_header,
         patch(f"{_RENDER_MODULE}.load_exr_channels", side_effect=bench.load_exr_channels),
         patch(f"{_NODE_MODULE}.ProjectFileParameter", side_effect=bench.project_file_parameter),
         patch.object(GriptapeNodes, "handle_request", side_effect=bench.handle_request),
@@ -872,7 +891,7 @@ class TestCaching:
         assert path in _result_details(node)
 
     def test_a_scan_failure_does_not_break_the_value_set(self, harness: _Harness, tmp_path: Path) -> None:
-        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=RuntimeError("corrupt header")):
+        with patch(f"{_NODE_MODULE}.read_header", side_effect=RuntimeError("corrupt header")):
             node = _make_node()
             node.set_parameter_value("path", str(_single_file(tmp_path)))
         assert node.get_parameter_value("path")
@@ -1034,7 +1053,8 @@ class TestConcurrentPathChanges:
             waiting.set()
             await node.wait_for_pending_scan()
 
-        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=scan_header):
+        _, async_header = _stub_header_reader(scan_header)
+        with async_header:
             node.set_parameter_value("path", str(first_path))
             await asyncio.wait_for(started.wait(), timeout=5)
             old_waiter = asyncio.create_task(wait_for_first_scan())
@@ -1233,7 +1253,8 @@ class TestHeaderMetadata:
                     raise RuntimeError("Test did not release the header read")
             return harness.scan_exr_header(path, header_only=header_only)
 
-        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=read_header):
+        _, async_header = _stub_header_reader(read_header)
+        with async_header:
             node.set_parameter_value("frame", 1002)
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
@@ -1258,7 +1279,7 @@ class TestHeaderMetadata:
         node.set_parameter_value("path", _make_sequence([first, later], start=1001))
         assert node.parameter_output_values["owner"] == "first frame"
 
-        with patch(f"{_NODE_MODULE}.scan_exr_header", side_effect=RuntimeError("unreadable frame")):
+        with patch(f"{_NODE_MODULE}.read_header", side_effect=RuntimeError("unreadable frame")):
             node.set_parameter_value("frame", 1002)
 
         assert node.parameter_output_values["owner"] == ""

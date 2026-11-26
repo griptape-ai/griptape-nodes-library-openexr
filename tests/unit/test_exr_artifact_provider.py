@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from griptape_nodes_openexr.artifact_providers.exr_artifact_provider import (
     EXRArtifactMetadata,
     EXRArtifactProvider,
@@ -9,6 +11,16 @@ from griptape_nodes_openexr.artifact_providers.exr_artifact_provider import (
 from griptape_nodes_openexr.artifact_providers.exr_preview_generator import EXRPreviewGenerator
 
 _EXR_MAGIC = b"\x76\x2f\x31\x01"
+
+
+def test_artifact_metadata_reads_the_fixture_header() -> None:
+    path = Path(__file__).parents[1] / "data" / "multi_part.exr"
+
+    metadata = EXRArtifactProvider.get_artifact_metadata(str(path))
+
+    assert metadata is not None
+    assert metadata.part_count == 3
+    assert metadata.channel_count == 4
 
 
 class TestEXRArtifactProviderClassMethods:

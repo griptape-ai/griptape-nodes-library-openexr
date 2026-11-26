@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Self, cast, overload
 
@@ -262,9 +262,11 @@ class BackgroundBinding[Input, Output]:
         key: Callable[[Input], object],
         snapshot: Callable[[Input], Input] | None,
         on_error: Callable[[Input, Exception], None] | None,
+        work_async: Callable[[Input], Awaitable[Output]] | None = None,
     ) -> None:
         self._current_key = current_key
         self._work = work
+        self._work_async = work_async
         self._apply = apply
         self._key = key
         self._snapshot = snapshot
@@ -326,7 +328,9 @@ class BackgroundBinding[Input, Output]:
 
     async def _run(self, value: Input, key: object, generation: int) -> None:
         try:
-            result = await to_thread(self._work, value)
+            result = (
+                await self._work_async(value) if self._work_async is not None else await to_thread(self._work, value)
+            )
         except asyncio.CancelledError:
             raise
         except (ValueError, RuntimeError) as error:
@@ -374,8 +378,13 @@ class ReactiveNode(SuccessFailureNode):
         key: Callable[[Input], object],
         snapshot: Callable[[Input], Input] | None = None,
         on_error: Callable[[Input, Exception], None] | None = None,
+        work_async: Callable[[Input], Awaitable[Output]] | None = None,
     ) -> BackgroundBinding[Input, Output]:
-        """Bind an existing parameter to blocking work, loop-side apply and optional blocking follow-up."""
+        """Bind an existing parameter to work and apply its result on the caller's loop.
+
+        The async callback owns its cancellation. Without one, work is threaded
+        on the loop. Callers without a running loop always use work inline.
+        """
         if self.get_parameter_by_name(parameter.name) is not parameter or parameter.name in self._reactive_updates:
             msg = f"'{parameter.name}' must be registered and have no existing reactive binding."
             raise ValueError(msg)
@@ -386,6 +395,7 @@ class ReactiveNode(SuccessFailureNode):
             key=key,
             snapshot=snapshot,
             on_error=on_error,
+            work_async=work_async,
         )
         self._reactive_updates[parameter.name] = binding.start
         return binding

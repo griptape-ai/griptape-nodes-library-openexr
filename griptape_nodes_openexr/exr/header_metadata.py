@@ -6,11 +6,11 @@ import json
 from dataclasses import asdict
 from typing import TYPE_CHECKING, NamedTuple
 
-from griptape_nodes.exe_types.core_types import Parameter, ParameterMode
-
 from griptape_nodes_openexr.exr.exr_types import _convert_attribute_value
 
 if TYPE_CHECKING:
+    from griptape_nodes.exe_types.core_types import Parameter
+
     from griptape_nodes_openexr.exr.exr_types import EXRHeader, WindowCoordinates
 
 
@@ -37,6 +37,8 @@ _OUTPUTS = (
 
 def header_metadata_parameters() -> list[Parameter]:
     """Build fixed, read-only ports that are available during workflow restoration."""
+    from griptape_nodes.exe_types.core_types import Parameter, ParameterMode
+
     return [
         Parameter(
             name=output.name,

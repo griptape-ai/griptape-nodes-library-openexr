@@ -34,7 +34,8 @@ from griptape_nodes_openexr.exr.colour.tone_mapping import (
     to_uint8,
     validate_tone_mapping,
 )
-from griptape_nodes_openexr.exr.exr_io import build_rgb_array, load_exr_channels, scan_exr_header
+from griptape_nodes_openexr.exr.exr_io import build_rgb_array, load_exr_channels
+from griptape_nodes_openexr.exr.header_subprocess import read_header_async
 
 if TYPE_CHECKING:
     from griptape_nodes.retained_mode.engine import Engine
@@ -132,7 +133,7 @@ class EXRPreviewGenerator(BaseArtifactPreviewGenerator):
     def get_parameters(cls) -> type[BaseGeneratorParameters]:
         return EXRPreviewParameters
 
-    def _render_preview_bytes(self) -> bytes:
+    def _render_preview_bytes(self, channel_names: list[str]) -> bytes:
         """Decode, tone map, resize and encode the EXR into preview bytes.
 
         Synchronous and CPU-bound; run off the event loop via `to_thread`.
@@ -140,13 +141,6 @@ class EXRPreviewGenerator(BaseArtifactPreviewGenerator):
         Raises:
             RuntimeError: If the EXR file has no displayable channels.
         """
-        # header_only avoids loading pixel data just to enumerate channels.
-        exr_data = scan_exr_header(self.source_file_location, header_only=True)
-        # The preview generator API just asks for preview so assume the first part
-        # in the EXR.
-        part = exr_data.parts[0]
-        channel_names = [ch.name for ch in part.channels]
-
         rgb_names = select_display_channels(channel_names)
         if not rgb_names:
             msg = f"No displayable channels found in '{self.source_file_location}'"
@@ -184,7 +178,9 @@ class EXRPreviewGenerator(BaseArtifactPreviewGenerator):
         """
         # Decode/tone map/encode is CPU-bound; keep it off the engine's event loop so
         # concurrent preview requests do not serialise behind each other.
-        output_bytes = await to_thread(self._render_preview_bytes)
+        header = await read_header_async(self.source_file_location)
+        channel_names = [channel.name for channel in header.data.parts[0].channels]
+        output_bytes = await to_thread(self._render_preview_bytes, channel_names)
 
         destination_path = str(Path(self.destination_preview_directory) / self.destination_preview_file_name)
         write_request = WriteFileRequest(

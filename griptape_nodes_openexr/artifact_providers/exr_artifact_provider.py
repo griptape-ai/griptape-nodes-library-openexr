@@ -11,7 +11,7 @@ from griptape_nodes.retained_mode.managers.artifact_providers.base_artifact_prov
     BaseArtifactProvider,
 )
 
-from griptape_nodes_openexr.exr.exr_io import scan_exr_header
+from griptape_nodes_openexr.exr.header_subprocess import read_header
 
 if TYPE_CHECKING:
     from griptape_nodes.retained_mode.managers.artifact_providers.base_artifact_preview_generator import (
@@ -72,7 +72,7 @@ class EXRArtifactProvider(BaseArtifactProvider):
     @classmethod
     def get_artifact_metadata(cls, source_path: str) -> EXRArtifactMetadata | None:
         try:
-            exr_data = scan_exr_header(source_path, header_only=True)
+            exr_data = read_header(source_path).data
             # Devoid of further information take the first part in the file we find
             # and return its metadata.
             part = exr_data.parts[0]
