@@ -62,6 +62,7 @@ from griptape_nodes_openexr.exr.exr_types import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from io import BytesIO
 
     from griptape_nodes_openexr.exr.exr_header_artifact import EXRChannelArtifact
 
@@ -299,7 +300,7 @@ def _decode_parts_channels(
 
 
 def write_exr_channels(
-    output_path: str,
+    output_path: str | BytesIO,
     channels: dict[str, np.ndarray],
     compression: OpenEXR.Compression | None = None,
     pixel_type: str = "half",
@@ -308,7 +309,7 @@ def write_exr_channels(
     """Write a dict of channel arrays to a single-part scanline EXR file.
 
     Args:
-        output_path: Filesystem path for the output file.
+        output_path: Filesystem path or a fresh in-memory binary buffer.
         channels: Mapping of channel name to float32 (or any numeric) array of
             shape ``(height, width)``.  Arrays are converted to float16 or float32
             depending on ``pixel_type`` before writing.
@@ -341,12 +342,10 @@ def write_exr_channels(
     header["type"] = OpenEXR.scanlineimage
 
     try:
-        # OpenEXR binding requires a real filesystem path — no in-memory API. Callers
-        # pass a temp path here; the final destination write goes through WriteFileRequest.
-        # TODO: revisit once artifact manager is pluggable https://github.com/griptape-ai/griptape-nodes-library-openexr/issues/9
         OpenEXR.File(header, converted).write(output_path)
     except Exception as e:
-        msg = f"Failed to write EXR file '{output_path}': {e}"
+        target = f"file '{output_path}'" if isinstance(output_path, str) else "to memory"
+        msg = f"Failed to write EXR {target}: {e}"
         raise RuntimeError(msg) from e
 
 

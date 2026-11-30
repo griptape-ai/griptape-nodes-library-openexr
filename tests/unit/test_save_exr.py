@@ -152,22 +152,11 @@ class TestWriteExrChannelsHelper:
 
 @pytest.fixture()
 def mock_project_file(tmp_path: Path):
-    """Patch ProjectFileParameter and GriptapeNodes so SaveEXR runs without the engine."""
+    """Patch ProjectFileParameter so SaveEXR can publish without the engine."""
     from griptape_nodes.files.file import File, FileLoadError
-    from griptape_nodes.retained_mode.events.os_events import (
-        DeleteFileRequest,
-        FileIOFailureReason,
-        ReadFileRequest,
-        ReadFileResultSuccess,
-    )
-    from griptape_nodes.retained_mode.events.project_events import (
-        GetPathForMacroRequest,
-        GetPathForMacroResultSuccess,
-    )
-    from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+    from griptape_nodes.retained_mode.events.os_events import FileIOFailureReason
 
     output_path = tmp_path / "output.exr"
-    scratch_path = tmp_path / "scratch" / "temp.exr"
 
     def _write_bytes(content: bytes) -> File:
         output_path.write_bytes(content)
@@ -185,33 +174,7 @@ def mock_project_file(tmp_path: Path):
     instance = MagicMock()
     instance.build_file.return_value = dest
 
-    def _handle_request(request):
-        if isinstance(request, ReadFileRequest):
-            assert request.file_path is not None
-            data = Path(request.file_path).read_bytes()
-            return ReadFileResultSuccess(
-                content=data,
-                file_size=len(data),
-                mime_type="application/octet-stream",
-                encoding=None,
-                result_details="",
-            )
-        if isinstance(request, DeleteFileRequest):
-            assert request.path is not None
-            Path(request.path).unlink(missing_ok=True)
-            return MagicMock()
-        if isinstance(request, GetPathForMacroRequest):
-            # Macro paths resolve over the event bus, so the scratch destination
-            # SaveEXR builds from the save_temp_file situation is answered here.
-            return GetPathForMacroResultSuccess(
-                resolved_path=scratch_path, absolute_path=scratch_path, result_details=""
-            )
-        return MagicMock()
-
-    with (
-        patch("griptape_nodes_openexr.nodes.save_exr.ProjectFileParameter", return_value=instance),
-        patch.object(GriptapeNodes, "handle_request", side_effect=_handle_request),
-    ):
+    with patch("griptape_nodes_openexr.nodes.save_exr.ProjectFileParameter", return_value=instance):
         yield output_path
 
 
@@ -448,6 +411,10 @@ class TestSaveEXRParameters:
         node.set_parameter_value("image_in", _make_image_artifact())
         node.set_parameter_value("pixel_type", "HALF")
         asyncio.run(node.aprocess())
+        channels = node.parameter_output_values["output_part"].channels
+        assert [channel.name for channel in channels] == ["R", "G", "B"]
+        assert all(channel.pixel_type is PixelType.HALF for channel in channels)
+        assert all((channel.x_sampling, channel.y_sampling) == (1, 1) for channel in channels)
         with OpenEXR.File(str(mock_project_file), separate_channels=True) as f:
             assert f.parts[0].channels["R"].pixels.dtype == np.float16
 
@@ -456,6 +423,10 @@ class TestSaveEXRParameters:
         node.set_parameter_value("image_in", _make_image_artifact())
         node.set_parameter_value("pixel_type", "FLOAT")
         asyncio.run(node.aprocess())
+        channels = node.parameter_output_values["output_part"].channels
+        assert [channel.name for channel in channels] == ["R", "G", "B"]
+        assert all(channel.pixel_type is PixelType.FLOAT for channel in channels)
+        assert all((channel.x_sampling, channel.y_sampling) == (1, 1) for channel in channels)
         with OpenEXR.File(str(mock_project_file), separate_channels=True) as f:
             assert f.parts[0].channels["R"].pixels.dtype == np.float32
 
@@ -632,140 +603,44 @@ class TestSaveEXRMetadata:
             assert hdr.get("software") == "file-software"
 
 
-# ---------------------------------------------------------------------------
-# _write_to_bytes — temp file placement via Project Situation
-# ---------------------------------------------------------------------------
-
-
-class TestWriteToBytesUsesSituation:
-    def _handle_request(self, scratch: Path):
-        from griptape_nodes.retained_mode.events.os_events import ReadFileRequest, ReadFileResultSuccess
-
-        def _handler(request):
-            if isinstance(request, ReadFileRequest):
-                assert request.file_path is not None
-                data = Path(request.file_path).read_bytes()
-                return ReadFileResultSuccess(
-                    content=data,
-                    file_size=len(data),
-                    mime_type="application/octet-stream",
-                    encoding=None,
-                    result_details="",
-                )
-            return MagicMock()
-
-        return _handler
-
-    def test_uses_save_temp_file_situation(self, tmp_path: Path) -> None:
+class TestSaveEXREncoding:
+    def test_publishes_exr_without_scratch_io(self, mock_project_file: Path) -> None:
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 
-        from griptape_nodes_openexr.nodes.save_exr import _write_to_bytes
+        node = _make_node(mock_project_file)
+        node.set_parameter_value("image_in", _make_image_artifact())
+        node.set_parameter_value("compression", "PIZ")
+        node.set_parameter_value("pixel_type", "FLOAT")
+        node.set_parameter_value("metadata_owner", "file-owner")
 
-        scratch = tmp_path / "scratch.exr"
-        dest = MagicMock()
-        dest.resolve.return_value = str(scratch)
+        with patch.object(
+            GriptapeNodes, "handle_request", side_effect=AssertionError("Unexpected engine request")
+        ) as dispatch:
+            asyncio.run(node.aprocess())
 
-        with (
-            patch("griptape_nodes_openexr.nodes.save_exr.ProjectFileDestination") as mock_pfd,
-            patch.object(GriptapeNodes, "handle_request", side_effect=self._handle_request(scratch)),
-        ):
-            mock_pfd.from_situation.return_value = dest
-            _write_to_bytes({"R": _ramp()}, OpenEXR.NO_COMPRESSION, "half", PixelType.HALF)
+        assert _was_successful(node), _result_details(node)
+        dispatch.assert_not_called()
+        assert list(mock_project_file.parent.iterdir()) == [mock_project_file]
+        with OpenEXR.File(str(mock_project_file), separate_channels=True) as exr:
+            header = exr.header()
+            assert header["compression"] == OpenEXR.PIZ_COMPRESSION
+            assert header["owner"] == "file-owner"
+            red = exr.channels()["R"].pixels
+            assert red.dtype == np.float32
+            np.testing.assert_array_equal(red, np.ones((H, W), dtype=np.float32))
 
-        mock_pfd.from_situation.assert_called_once()
-        call_args = mock_pfd.from_situation.call_args
-        positional = call_args.args
-        keyword = call_args.kwargs
-        filename_used = positional[0] if positional else keyword.get("filename", "")
-        situation_used = positional[1] if len(positional) > 1 else keyword.get("situation")
-        assert situation_used == "save_temp_file"
-        assert isinstance(filename_used, str)
-        assert filename_used.startswith("scratch-")
-        assert filename_used.endswith(".exr")
-
-    def test_returns_valid_exr_bytes(self, tmp_path: Path) -> None:
-        from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-
-        from griptape_nodes_openexr.nodes.save_exr import _write_to_bytes
-
-        scratch = tmp_path / "scratch.exr"
-        dest = MagicMock()
-        dest.resolve.return_value = str(scratch)
+    def test_encoder_failure_skips_destination_write(self, mock_project_file: Path) -> None:
+        node = _make_node(mock_project_file)
+        node.set_parameter_value("image_in", _make_image_artifact())
 
         with (
-            patch("griptape_nodes_openexr.nodes.save_exr.ProjectFileDestination") as mock_pfd,
-            patch.object(GriptapeNodes, "handle_request", side_effect=self._handle_request(scratch)),
+            patch(
+                "griptape_nodes_openexr.nodes.save_exr.write_exr_channels", side_effect=RuntimeError("encode failed")
+            ),
+            patch.object(node._output_file, "build_file") as build_file,
         ):
-            mock_pfd.from_situation.return_value = dest
-            exr_bytes, channel_infos = _write_to_bytes({"R": _ramp()}, OpenEXR.NO_COMPRESSION, "half", PixelType.HALF)
+            asyncio.run(node.aprocess())
 
-        assert isinstance(exr_bytes, bytes)
-        assert len(exr_bytes) > 0
-        assert len(channel_infos) == 1
-        assert channel_infos[0].name == "R"
-
-    def test_creates_parent_directory_if_missing(self, tmp_path: Path) -> None:
-        from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-
-        from griptape_nodes_openexr.nodes.save_exr import _write_to_bytes
-
-        # Resolve to a path whose parent does not yet exist
-        scratch = tmp_path / "temp" / "scratch.exr"
-        assert not scratch.parent.exists()
-
-        dest = MagicMock()
-        dest.resolve.return_value = str(scratch)
-
-        with (
-            patch("griptape_nodes_openexr.nodes.save_exr.ProjectFileDestination") as mock_pfd,
-            patch.object(GriptapeNodes, "handle_request", side_effect=self._handle_request(scratch)),
-        ):
-            mock_pfd.from_situation.return_value = dest
-            exr_bytes, _ = _write_to_bytes({"R": _ramp()}, OpenEXR.NO_COMPRESSION, "half", PixelType.HALF)
-
-        assert isinstance(exr_bytes, bytes) and len(exr_bytes) > 0
-
-    def test_unique_filename_per_invocation(self, tmp_path: Path) -> None:
-        from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-
-        from griptape_nodes_openexr.nodes.save_exr import _write_to_bytes
-
-        scratch1 = tmp_path / "scratch1.exr"
-        scratch2 = tmp_path / "scratch2.exr"
-        dest1, dest2 = MagicMock(), MagicMock()
-        dest1.resolve.return_value = str(scratch1)
-        dest2.resolve.return_value = str(scratch2)
-        filenames: list[str] = []
-
-        def _side_effect(filename: str, situation: str) -> MagicMock:
-            filenames.append(filename)
-            return dest1 if len(filenames) == 1 else dest2
-
-        def _handle(scratch_ref: list[Path]):
-            from griptape_nodes.retained_mode.events.os_events import ReadFileRequest, ReadFileResultSuccess
-
-            def _handler(request):
-                if isinstance(request, ReadFileRequest):
-                    assert request.file_path is not None
-                    data = Path(request.file_path).read_bytes()
-                    return ReadFileResultSuccess(
-                        content=data,
-                        file_size=len(data),
-                        mime_type="application/octet-stream",
-                        encoding=None,
-                        result_details="",
-                    )
-                return MagicMock()
-
-            return _handler
-
-        with (
-            patch("griptape_nodes_openexr.nodes.save_exr.ProjectFileDestination") as mock_pfd,
-            patch.object(GriptapeNodes, "handle_request", side_effect=_handle([])),
-        ):
-            mock_pfd.from_situation.side_effect = _side_effect
-            _write_to_bytes({"R": _ramp()}, OpenEXR.NO_COMPRESSION, "half", PixelType.HALF)
-            _write_to_bytes({"R": _ramp()}, OpenEXR.NO_COMPRESSION, "half", PixelType.HALF)
-
-        assert len(filenames) == 2
-        assert filenames[0] != filenames[1]
+        assert _was_successful(node) is False
+        assert _result_details(node) == "Failed to write EXR: encode failed"
+        build_file.assert_not_called()
