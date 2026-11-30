@@ -332,9 +332,7 @@ class SaveEXR(SuccessFailureNode):
         extra_header = _build_extra_header(meta)
 
         try:
-            exr_bytes, channel_infos = _write_to_bytes(
-                channels, oxr_compression, pixel_type_str, pixel_type_enum, extra_header
-            )
+            exr_bytes = _write_to_bytes(channels, oxr_compression, pixel_type_str, extra_header)
         except Exception as e:
             self._on_fail_handler(f"Failed to write EXR: {e}")
             return
@@ -368,6 +366,9 @@ class SaveEXR(SuccessFailureNode):
             software=meta["software"],
             custom=meta["custom"],
         )
+        channel_infos = [
+            EXRChannelInfo(name=name, pixel_type=pixel_type_enum, x_sampling=1, y_sampling=1) for name in channels
+        ]
         output_part = EXRPartArtifact(
             file_path=saved.location,
             part_index=0,
@@ -491,15 +492,9 @@ def _write_to_bytes(
     channels: dict[str, np.ndarray],
     compression: OpenEXR.Compression,
     pixel_type: str,
-    pixel_type_enum: PixelType,
     extra_header: dict | None = None,
-) -> tuple[bytes, list[EXRChannelInfo]]:
-    """Encode channels in memory and return the EXR bytes and channel information."""
+) -> bytes:
+    """Encode channels in memory and return the EXR bytes."""
     with io.BytesIO() as buffer:
         write_exr_channels(buffer, channels, compression=compression, pixel_type=pixel_type, extra_header=extra_header)
-        exr_bytes = buffer.getvalue()
-
-    channel_infos = [
-        EXRChannelInfo(name=name, pixel_type=pixel_type_enum, x_sampling=1, y_sampling=1) for name in channels
-    ]
-    return exr_bytes, channel_infos
+        return buffer.getvalue()

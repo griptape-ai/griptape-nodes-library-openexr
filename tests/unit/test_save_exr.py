@@ -411,6 +411,10 @@ class TestSaveEXRParameters:
         node.set_parameter_value("image_in", _make_image_artifact())
         node.set_parameter_value("pixel_type", "HALF")
         asyncio.run(node.aprocess())
+        channels = node.parameter_output_values["output_part"].channels
+        assert [channel.name for channel in channels] == ["R", "G", "B"]
+        assert all(channel.pixel_type is PixelType.HALF for channel in channels)
+        assert all((channel.x_sampling, channel.y_sampling) == (1, 1) for channel in channels)
         with OpenEXR.File(str(mock_project_file), separate_channels=True) as f:
             assert f.parts[0].channels["R"].pixels.dtype == np.float16
 
@@ -419,6 +423,10 @@ class TestSaveEXRParameters:
         node.set_parameter_value("image_in", _make_image_artifact())
         node.set_parameter_value("pixel_type", "FLOAT")
         asyncio.run(node.aprocess())
+        channels = node.parameter_output_values["output_part"].channels
+        assert [channel.name for channel in channels] == ["R", "G", "B"]
+        assert all(channel.pixel_type is PixelType.FLOAT for channel in channels)
+        assert all((channel.x_sampling, channel.y_sampling) == (1, 1) for channel in channels)
         with OpenEXR.File(str(mock_project_file), separate_channels=True) as f:
             assert f.parts[0].channels["R"].pixels.dtype == np.float32
 
