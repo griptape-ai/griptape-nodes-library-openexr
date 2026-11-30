@@ -5,8 +5,6 @@ from __future__ import annotations
 import io
 import json
 import logging
-import uuid
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,14 +16,6 @@ from griptape_nodes.exe_types.param_components.project_file_parameter import Pro
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.files.file import File
-from griptape_nodes.files.project_file import ProjectFileDestination
-from griptape_nodes.retained_mode.events.os_events import (
-    DeleteFileRequest,
-    DeleteFileResultFailure,
-    ReadFileRequest,
-    ReadFileResultSuccess,
-)
-from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 from griptape_nodes.traits.options import Options
 from PIL import Image
 
@@ -504,35 +494,10 @@ def _write_to_bytes(
     pixel_type_enum: PixelType,
     extra_header: dict | None = None,
 ) -> tuple[bytes, list[EXRChannelInfo]]:
-    """Write channels to a temp file, read back as bytes, return (bytes, channel_infos)."""
-    # OpenEXR's Python binding only accepts a filesystem path — no in-memory write API.
-    # Use the save_temp_file situation so the temp directory is configurable per-project.
-    dest = ProjectFileDestination.from_situation(f"scratch-{uuid.uuid4().hex}.exr", "save_temp_file")
-    tmp_path = str(dest.resolve())
-    # The save_temp_file situation carries create_dirs=True, but that flag is only
-    # honoured inside the engine's WriteFileRequest handler. write_exr_channels()
-    # calls the OpenEXR C binding directly, which requires the directory to already
-    # exist on disk — so we mkdir explicitly here.
-    Path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        write_exr_channels(
-            tmp_path, channels, compression=compression, pixel_type=pixel_type, extra_header=extra_header
-        )
-        # Read it back but skip any attempt to generate thumbnail for now until we add ArtfiactManager support.
-        read_result = GriptapeNodes.handle_request(
-            ReadFileRequest(file_path=tmp_path, should_transform_image_content_to_thumbnail=False, workspace_only=False)
-        )
-        if not isinstance(read_result, ReadFileResultSuccess):
-            raise RuntimeError(f"Failed to read temp EXR: {tmp_path}")
-        raw = read_result.content
-        if not isinstance(raw, bytes):
-            raise RuntimeError(f"Expected bytes from temp EXR, got {type(raw)}")
-        exr_bytes = raw
-    finally:
-        delete_result = GriptapeNodes.handle_request(DeleteFileRequest(path=tmp_path, workspace_only=False))
-        if isinstance(delete_result, DeleteFileResultFailure):
-            logger.warning("SaveEXR: failed to clean up temp file '%s': %s", tmp_path, delete_result.failure_reason)
+    """Encode channels in memory and return the EXR bytes and channel information."""
+    with io.BytesIO() as buffer:
+        write_exr_channels(buffer, channels, compression=compression, pixel_type=pixel_type, extra_header=extra_header)
+        exr_bytes = buffer.getvalue()
 
     channel_infos = [
         EXRChannelInfo(name=name, pixel_type=pixel_type_enum, x_sampling=1, y_sampling=1) for name in channels
